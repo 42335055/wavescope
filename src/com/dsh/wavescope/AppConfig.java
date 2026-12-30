@@ -24,6 +24,10 @@ public final class AppConfig {
 
     /** XY phosphor afterglow, milliseconds. 0 = no persistence. */
     public float xyPersistenceMs = 220.0f;
+    /** XY vector brightness scale (length factor S for segment brightness buckets). */
+    public float xyBrightness = 1.0f;
+    /** Pre-render 60 fps XY geometry for imported files on a background thread. */
+    public boolean xyPreRender = true;
     /** Cubic interpolation between raw samples for the XY vector trace. */
     public boolean xySmooth = true;
     /** Mirror the XY horizontal axis (X -> -X). */
@@ -33,6 +37,8 @@ public final class AppConfig {
     public boolean xySwap = false;
     public boolean xyPixelMode = false;
     public float xyPixelSizeDp = 2.5f;
+    /** Maximum number of new samples drawn per XY frame (display-only). */
+    public int xyPointCount = 2048;
     public int targetFps = 60;
     public boolean showMeasurements = true;
     /** Waterfall scroll speed multiplier (0 = paused). */
@@ -54,6 +60,12 @@ public final class AppConfig {
         if (triggerLevel > 1.0f) triggerLevel = 1.0f;
         if (xyPersistenceMs < 0.0f) xyPersistenceMs = 0.0f;
         if (xyPersistenceMs > 2000.0f) xyPersistenceMs = 2000.0f;
+        if (xyBrightness < 0.1f) xyBrightness = 0.1f;
+        if (xyBrightness > 8.0f) xyBrightness = 8.0f;
+        if (xyPointCount < 64) xyPointCount = 64;
+        if (xyPointCount > 16384) xyPointCount = 16384;
+        xyPointCount = (xyPointCount / 64) * 64;
+        if (xyPointCount < 64) xyPointCount = 64;
         boolean validFft = false;
         for (int size : FFT_SIZES) {
             if (size == fftSize) {
@@ -80,12 +92,15 @@ public final class AppConfig {
         c.autoTrigger = autoTrigger;
         c.mode = mode;
         c.xyPersistenceMs = xyPersistenceMs;
+        c.xyBrightness = xyBrightness;
+        c.xyPreRender = xyPreRender;
         c.xySmooth = xySmooth;
         c.xyMirrorX = xyMirrorX;
         c.xyMirrorY = xyMirrorY;
         c.xySwap = xySwap;
         c.xyPixelMode = xyPixelMode;
         c.xyPixelSizeDp = xyPixelSizeDp;
+        c.xyPointCount = xyPointCount;
         c.targetFps = targetFps;
         c.showMeasurements = showMeasurements;
         c.waterfallSpeed = waterfallSpeed;
@@ -106,6 +121,8 @@ public final class AppConfig {
         c.autoTrigger = p.getBoolean("autoTrigger", c.autoTrigger);
         c.mode = p.getInt("mode", c.mode);
         c.xyPersistenceMs = p.getFloat("xyPersistence", c.xyPersistenceMs);
+        c.xyBrightness = p.getFloat("xyBrightness", c.xyBrightness);
+        c.xyPreRender = p.getBoolean("xyPreRender", c.xyPreRender);
         c.xySmooth = p.getBoolean("xySmooth", c.xySmooth);
         c.xyMirrorX = p.getBoolean("xyMirrorX", c.xyMirrorX);
         c.xyMirrorY = p.getBoolean("xyMirrorY",
@@ -113,6 +130,7 @@ public final class AppConfig {
         c.xySwap = p.getBoolean("xySwap", c.xySwap);
         c.xyPixelMode = p.getBoolean("xyPixelMode", c.xyPixelMode);
         c.xyPixelSizeDp = p.getFloat("xyPixelSizeDp", c.xyPixelSizeDp);
+        c.xyPointCount = p.getInt("xyPointCount", c.xyPointCount);
         c.targetFps = p.getInt("targetFps", c.targetFps);
         c.showMeasurements = p.getBoolean("showMeasurements", c.showMeasurements);
         c.waterfallSpeed = p.getFloat("waterfallSpeed", c.waterfallSpeed);
@@ -135,12 +153,15 @@ public final class AppConfig {
                 .putBoolean("autoTrigger", autoTrigger)
                 .putInt("mode", mode)
                 .putFloat("xyPersistence", xyPersistenceMs)
+                .putFloat("xyBrightness", xyBrightness)
+                .putBoolean("xyPreRender", xyPreRender)
                 .putBoolean("xySmooth", xySmooth)
                 .putBoolean("xyMirrorX", xyMirrorX)
                 .putBoolean("xyMirrorY", xyMirrorY)
                 .putBoolean("xySwap", xySwap)
                 .putBoolean("xyPixelMode", xyPixelMode)
                 .putFloat("xyPixelSizeDp", xyPixelSizeDp)
+                .putInt("xyPointCount", xyPointCount)
                 .putInt("targetFps", targetFps)
                 .putBoolean("showMeasurements", showMeasurements)
                 .putFloat("waterfallSpeed", waterfallSpeed)

@@ -46,6 +46,42 @@ final class SpectrumWorker implements Runnable {
     };
     private static final int[] UNIQUE_N = {16384, 8192, 4096, 2048, 1024};
 
+    /**
+     * Waterfall color is normalised to a constant noise bandwidth. A larger
+     * FFT has narrower bins and therefore lower per-bin white-noise power;
+     * adding 10*log10(N/1024) makes white noise look equally dense in every
+     * FFT size/band without changing the dBFS curve.
+     */
+    static float waterfallDensityOffset(float hz, int fftSize) {
+        if (fftSize != 16384) {
+            return (float) (10.0 * Math.log10(Math.max(1, fftSize) / 1024.0));
+        }
+        int idx = 0;
+        while (idx < EDGES.length - 2 && hz >= EDGES[idx + 1]) idx++;
+        float offset = 10f * (float) Math.log10(BAND_N[idx] / 1024.0);
+        float start = EDGES[idx];
+        if (idx > 0 && BAND_N[idx] != BAND_N[idx - 1]) {
+            float lo = start * 0.90f;
+            float hi = start * 1.10f;
+            if (hz >= lo && hz <= hi) {
+                float t = (hz - lo) / Math.max(1f, hi - lo);
+                float prev = 10f * (float) Math.log10(BAND_N[idx - 1] / 1024.0);
+                offset = offset * t + prev * (1f - t);
+            }
+        }
+        float end = EDGES[idx + 1];
+        if (idx + 1 < BAND_N.length && BAND_N[idx] != BAND_N[idx + 1]) {
+            float lo = end * 0.90f;
+            float hi = end * 1.10f;
+            if (hz >= lo && hz <= hi) {
+                float t = (hz - lo) / Math.max(1f, hi - lo);
+                float next = 10f * (float) Math.log10(BAND_N[idx + 1] / 1024.0);
+                offset = offset * (1f - t) + next * t;
+            }
+        }
+        return offset;
+    }
+
     private static final class Band {
         final int n;
         final int bins;
@@ -294,14 +330,16 @@ final class SpectrumWorker implements Runnable {
         int n = b.n;
         int start = Math.max(0, used - n);
         int count = used - start;
+        int limit = Math.min(n, count);
+        float invScale = 1.0f / 32768.0f;
         for (int ch = 0; ch < channels; ch++) {
-            for (int i = 0; i < n; i++) {
-                if (i < count) {
-                    int idx = (start + i) * channels + ch;
-                    b.re[i] = (pcm[idx] / 32768.0f) * b.window[i];
-                } else {
-                    b.re[i] = 0.0f;
-                }
+            int idx = start * channels + ch;
+            for (int i = 0; i < limit; i++, idx += channels) {
+                b.re[i] = pcm[idx] * invScale * b.window[i];
+                b.im[i] = 0.0f;
+            }
+            for (int i = limit; i < n; i++) {
+                b.re[i] = 0.0f;
                 b.im[i] = 0.0f;
             }
             Fft.transform(b.re, b.im);
@@ -339,7 +377,7 @@ final class SpectrumWorker implements Runnable {
                 float t = (f - lo) / Math.max(1f, hi - lo);
                 Band prev = band(BAND_N[bandIndex - 1]);
                 if (prev != null) {
-                    v = v * t + bandValue(prev, rate, f, left) * (1f - t);
+                    v = blendDb(v, bandValue(prev, rate, f, left), 1f - t);
                 }
             }
         }
@@ -351,11 +389,18 @@ final class SpectrumWorker implements Runnable {
                 float t = (f - lo) / Math.max(1f, hi - lo);
                 Band next = band(BAND_N[bandIndex + 1]);
                 if (next != null) {
-                    v = v * (1f - t) + bandValue(next, rate, f, left) * t;
+                    v = blendDb(v, bandValue(next, rate, f, left), t);
                 }
             }
         }
         return v;
+    }
+
+    private float blendDb(float a, float b, float t) {
+        double pa = Math.pow(10.0, a / 10.0);
+        double pb = Math.pow(10.0, b / 10.0);
+        double p = pa * (1.0 - t) + pb * t;
+        return (float) (10.0 * Math.log10(Math.max(p, 1e-12)));
     }
 
     private float bandValue(Band b, int rate, float f, boolean left) {

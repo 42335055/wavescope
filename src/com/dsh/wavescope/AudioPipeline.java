@@ -11,6 +11,32 @@ public final class AudioPipeline {
     private final short[] ring = new short[CAPACITY_SAMPLES];
     private final Object lock = new Object();
 
+    private static void writeRingRange(short[] ring, long startSample, short[] src,
+                                       int srcOffset, int count) {
+        int done = 0;
+        long pos = startSample;
+        while (done < count) {
+            int index = (int) (pos & (CAPACITY_SAMPLES - 1));
+            int chunk = Math.min(count - done, CAPACITY_SAMPLES - index);
+            System.arraycopy(src, srcOffset + done, ring, index, chunk);
+            done += chunk;
+            pos += chunk;
+        }
+    }
+
+    private static void readRingRange(short[] ring, long startSample, short[] dst, int dstOffset,
+                                      int count) {
+        int done = 0;
+        long pos = startSample;
+        while (done < count) {
+            int index = (int) (pos & (CAPACITY_SAMPLES - 1));
+            int chunk = Math.min(count - done, CAPACITY_SAMPLES - index);
+            System.arraycopy(ring, index, dst, dstOffset + done, chunk);
+            done += chunk;
+            pos += chunk;
+        }
+    }
+
     private long writtenSamples;
     private int sampleRate;
     private int channelCount = 1;
@@ -50,11 +76,8 @@ public final class AudioPipeline {
                 return;
             }
 
-            for (int i = 0; i < usable; i++) {
-                int index = (int) (writtenSamples & (CAPACITY_SAMPLES - 1));
-                ring[index] = samples[safeOffset + i];
-                writtenSamples++;
-            }
+            writeRingRange(ring, writtenSamples, samples, safeOffset, usable);
+            writtenSamples += usable;
             hasData = true;
         }
     }
@@ -82,10 +105,7 @@ public final class AudioPipeline {
             }
 
             long start = writtenSamples - samples;
-            for (int i = 0; i < samples; i++) {
-                int index = (int) ((start + i) & (CAPACITY_SAMPLES - 1));
-                dst[i] = ring[index];
-            }
+            readRingRange(ring, start, dst, 0, samples);
             return frames;
         }
     }
@@ -148,10 +168,7 @@ public final class AudioPipeline {
             }
             long startSample = from * channels;
             int samples = frames * channels;
-            for (int i = 0; i < samples; i++) {
-                int index = (int) ((startSample + i) & (CAPACITY_SAMPLES - 1));
-                dst[i] = ring[index];
-            }
+            readRingRange(ring, startSample, dst, 0, samples);
             return frames;
         }
     }

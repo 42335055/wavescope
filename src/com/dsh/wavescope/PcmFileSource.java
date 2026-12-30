@@ -48,6 +48,28 @@ final class PcmFileSource {
         return count;
     }
 
+    /** Reads an arbitrary contiguous range of decoded frames. */
+    int readFrames(long startFrame, int frameCount, short[] dst) throws IOException {
+        if (frameCount <= 0) return 0;
+        long from = Math.max(0L, Math.min(startFrame, totalFrames));
+        int count = (int) Math.min(frameCount, totalFrames - from);
+        if (count <= 0) return 0;
+        int samples = count * channels;
+        int need = samples * 2;
+        if (dst.length < samples) return 0;
+        synchronized (lock) {
+            if (bytes.length < need) bytes = new byte[need];
+            raf.seek(from * channels * 2L);
+            raf.readFully(bytes, 0, need);
+            for (int i = 0; i < samples; i++) {
+                int lo = bytes[i * 2] & 0xFF;
+                int hi = bytes[i * 2 + 1];
+                dst[i] = (short) (lo | (hi << 8));
+            }
+        }
+        return count;
+    }
+
     void close() {
         try { raf.close(); } catch (IOException ignored) {}
         //noinspection ResultOfMethodCallIgnored

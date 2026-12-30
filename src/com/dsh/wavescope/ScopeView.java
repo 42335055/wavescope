@@ -98,12 +98,20 @@ public final class ScopeView extends View {
     private int fitCount;
 
     private float xyPersistenceMs = 320.0f;
+    private float xyBrightness = 1.0f;
+    private int xyPointLimit = 2048;
+    private boolean xyHasLastPoint;
+    private float xyLastPointX;
+    private float xyLastPointY;
     private boolean xySmooth = true;
     private boolean xyMirrorX = false;
     private boolean xyMirrorY = false;
     private boolean xySwap = false;
     private boolean xyPixelMode = false;
     private float xyPixelSizeDp = 2.5f;
+    private boolean xyPreRender = true;
+    private XyFrameCache xyFrameCache;
+    private int xyCachedFrameIndex = -1;
     private boolean showMeasurements = true;
     private float waterfallSpeed = 1.0f;
     private float waterfallBlack = 0.0f;
@@ -137,7 +145,6 @@ public final class ScopeView extends View {
     private final Paint hintBodyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint hintDashPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint xyGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint xyCorePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint xyBitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint overlayLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -162,9 +169,15 @@ public final class ScopeView extends View {
     private final Path fillPathL = new Path();
     private final Path fillPathR = new Path();
     private final Path xyPath = new Path();
+    private static final int XY_BRIGHTNESS_BUCKETS = 16;
+    private final Path[] xyBrightnessPaths = new Path[XY_BRIGHTNESS_BUCKETS];
     private float[] xyScatter = new float[0];
     private float[] curveYL = new float[4096];
     private float[] curveYR = new float[4096];
+    private float[] xtEnvMaxL = new float[0];
+    private float[] xtEnvMinL = new float[0];
+    private float[] xtEnvMaxR = new float[0];
+    private float[] xtEnvMinR = new float[0];
 
     private short[] frameBuffer = new short[0];
 
@@ -412,19 +425,15 @@ public final class ScopeView extends View {
         dotPaint.setStyle(Paint.Style.FILL);
         dotPaint.setColor(colorCyan);
 
-        xyGlowPaint.setStyle(Paint.Style.STROKE);
-        xyGlowPaint.setStrokeWidth(dp(4.2f));
-        xyGlowPaint.setColor(Color.YELLOW);
-        xyGlowPaint.setAlpha(16);
-        xyGlowPaint.setStrokeCap(Paint.Cap.ROUND);
-        xyGlowPaint.setStrokeJoin(Paint.Join.ROUND);
-
         xyCorePaint.setStyle(Paint.Style.STROKE);
         xyCorePaint.setStrokeWidth(dp(1.25f));
         xyCorePaint.setColor(Color.YELLOW);
         xyCorePaint.setAlpha(150);
         xyCorePaint.setStrokeCap(Paint.Cap.ROUND);
         xyCorePaint.setStrokeJoin(Paint.Join.ROUND);
+        for (int i = 0; i < xyBrightnessPaths.length; i++) {
+            xyBrightnessPaths[i] = new Path();
+        }
 
         xyBitmapPaint.setFilterBitmap(false);
         xyBitmapPaint.setDither(false);
@@ -533,8 +542,22 @@ public final class ScopeView extends View {
         invalidate();
     }
 
+    public void setXyPointLimit(int points) {
+        int value = Math.max(64, Math.min(16384, points));
+        if (value != xyPointLimit) {
+            xyPointLimit = value;
+            clearXyPhosphor();
+            invalidate();
+        }
+    }
+
     public void setXyPersistenceMs(float ms) {
         this.xyPersistenceMs = Math.max(0.0f, Math.min(2000.0f, ms));
+        invalidate();
+    }
+
+    public void setXyBrightness(float brightness) {
+        this.xyBrightness = Math.max(0.1f, Math.min(8.0f, brightness));
         invalidate();
     }
 
@@ -600,14 +623,10 @@ public final class ScopeView extends View {
         float cell = dp(xyPixelSizeDp);
         if (xyPixelMode) {
             xyCorePaint.setStrokeCap(Paint.Cap.SQUARE);
-            xyGlowPaint.setStrokeCap(Paint.Cap.SQUARE);
             xyCorePaint.setStrokeWidth(cell);
-            xyGlowPaint.setStrokeWidth(cell * 2.4f);
         } else {
             xyCorePaint.setStrokeCap(Paint.Cap.ROUND);
-            xyGlowPaint.setStrokeCap(Paint.Cap.ROUND);
             xyCorePaint.setStrokeWidth(dp(1.25f));
-            xyGlowPaint.setStrokeWidth(dp(4.2f));
         }
     }
 
@@ -782,6 +801,9 @@ public final class ScopeView extends View {
         if (mode != MODE_XY || pipeline == null) {
             return true;
         }
+        if (xyPreRender && xyFrameCache != null && pcmFileSource != null) {
+            return xyFrameCache.frameIndexAt(playbackPositionUs) != xyCachedFrameIndex;
+        }
         if (!pipeline.hasData()) {
             return false;
         }
@@ -855,7 +877,18 @@ public final class ScopeView extends View {
     }
 
     public void setPcmSource(PcmFileSource source) {
-        pcmFileSource = source;
+        if (pcmFileSource != source) {
+            if (xyFrameCache != null) {
+                xyFrameCache.stop();
+                xyFrameCache = null;
+            }
+            pcmFileSource = source;
+            xyCachedFrameIndex = -1;
+            if (source != null) {
+                xyFrameCache = new XyFrameCache(source);
+            }
+            resetXyState();
+        }
         if (spectrumWorker != null) {
             spectrumWorker.setPcmSource(source);
         }
@@ -864,8 +897,25 @@ public final class ScopeView extends View {
 
     public void clearPcmSource() {
         pcmFileSource = null;
+        if (xyFrameCache != null) {
+            xyFrameCache.stop();
+            xyFrameCache = null;
+        }
+        xyCachedFrameIndex = -1;
+        resetXyState();
         if (spectrumWorker != null) {
             spectrumWorker.setPcmSource(null);
+        }
+    }
+
+    public void setXyPreRender(boolean enabled) {
+        if (xyPreRender != enabled) {
+            xyPreRender = enabled;
+            if (!enabled && xyFrameCache != null) {
+                xyFrameCache.stop();
+            }
+            xyCachedFrameIndex = -1;
+            resetXyState();
         }
     }
 
@@ -1949,36 +1999,54 @@ public final class ScopeView extends View {
     private void drawXtEnvelope(Canvas canvas, int start, int visible, int channels,
                                 int stereo, float centerY, float halfH) {
         int plotWidth = Math.max(1, (int) plot.width());
+        if (xtEnvMaxL.length < plotWidth) {
+            xtEnvMaxL = new float[plotWidth];
+            xtEnvMinL = new float[plotWidth];
+            xtEnvMaxR = new float[plotWidth];
+            xtEnvMinR = new float[plotWidth];
+        }
+        int frameLimit = frameBuffer.length / channels;
+        float scale = gain * zoomY / 32768.0f;
+        // Scan each pixel column once, keeping both glow and trace passes from
+        // walking the whole sample window a second time.
+        for (int px = 0; px < plotWidth; px++) {
+            int from = start + (int) ((long) visible * px / plotWidth);
+            int to = start + (int) ((long) visible * (px + 1) / plotWidth);
+            if (to <= from) to = from + 1;
+            if (to > frameLimit) to = frameLimit;
+            int minL = 32767;
+            int maxL = -32768;
+            int minR = 32767;
+            int maxR = -32768;
+            for (int i = from; i < to; i++) {
+                int idx = i * channels;
+                int l = frameBuffer[idx];
+                if (l < minL) minL = l;
+                if (l > maxL) maxL = l;
+                if (stereo == 1) {
+                    int r = frameBuffer[idx + 1];
+                    if (r < minR) minR = r;
+                    if (r > maxR) maxR = r;
+                }
+            }
+            xtEnvMaxL[px] = clamp(maxL * scale, -1.0f, 1.0f);
+            xtEnvMinL[px] = clamp(minL * scale, -1.0f, 1.0f);
+            if (stereo == 1) {
+                xtEnvMaxR[px] = clamp(maxR * scale, -1.0f, 1.0f);
+                xtEnvMinR[px] = clamp(minR * scale, -1.0f, 1.0f);
+            }
+        }
         for (int pass = 0; pass < 2; pass++) {
             Paint pL = pass == 0 ? glowL : traceL;
             Paint pR = pass == 0 ? glowR : traceR;
             for (int px = 0; px < plotWidth; px++) {
-                int from = start + (int) ((long) visible * px / plotWidth);
-                int to = start + (int) ((long) visible * (px + 1) / plotWidth);
-                if (to <= from) to = from + 1;
-                if (to > frameBuffer.length / channels) to = frameBuffer.length / channels;
-                int minL = 32767;
-                int maxL = -32768;
-                int minR = 32767;
-                int maxR = -32768;
-                for (int i = from; i < to; i++) {
-                    int idx = i * channels;
-                    int l = frameBuffer[idx];
-                    if (l < minL) minL = l;
-                    if (l > maxL) maxL = l;
-                    if (stereo == 1) {
-                        int r = frameBuffer[idx + 1];
-                        if (r < minR) minR = r;
-                        if (r > maxR) maxR = r;
-                    }
-                }
                 float x = plot.left + (plot.width() * px) / Math.max(1, plotWidth - 1);
-                float y1 = centerY - clamp((maxL / 32768.0f) * gain * zoomY, -1.0f, 1.0f) * halfH;
-                float y2 = centerY - clamp((minL / 32768.0f) * gain * zoomY, -1.0f, 1.0f) * halfH;
+                float y1 = centerY - xtEnvMaxL[px] * halfH;
+                float y2 = centerY - xtEnvMinL[px] * halfH;
                 canvas.drawLine(x, y1, x, y2, pL);
-                if (stereo == 1 && maxR >= minR) {
-                    float yr1 = centerY - clamp((maxR / 32768.0f) * gain * zoomY, -1.0f, 1.0f) * halfH;
-                    float yr2 = centerY - clamp((minR / 32768.0f) * gain * zoomY, -1.0f, 1.0f) * halfH;
+                if (stereo == 1 && xtEnvMaxR[px] >= xtEnvMinR[px]) {
+                    float yr1 = centerY - xtEnvMaxR[px] * halfH;
+                    float yr2 = centerY - xtEnvMinR[px] * halfH;
                     canvas.drawLine(x, yr1, x, yr2, pR);
                 }
             }
@@ -2139,6 +2207,9 @@ public final class ScopeView extends View {
         float halfY = plot.height() / 2.0f - dp(2);
         float cx = plot.centerX();
         float cy = plot.centerY();
+        float gainX = gain * zoomX * halfX;
+        float gainY = gain * zoomY * halfY;
+        float cell = dp(xyPixelSizeDp);
         int delay = channels >= 2 ? 0 : Math.max(1, Math.round(sampleRate * 0.0005f));
         for (int i = 0; i < count; i++) {
             int idx = i * channels;
@@ -2159,10 +2230,9 @@ public final class ScopeView extends View {
             }
             if (xyMirrorX) xv = -xv;
             if (xyMirrorY) yv = -yv;
-            float px = cx + xv * gain * zoomX * halfX;
-            float py = cy - yv * gain * zoomY * halfY;
+            float px = cx + xv * gainX;
+            float py = cy - yv * gainY;
             if (xyPixelMode) {
-                float cell = dp(xyPixelSizeDp);
                 px = Math.round(px / cell) * cell;
                 py = Math.round(py / cell) * cell;
             }
@@ -2171,13 +2241,61 @@ public final class ScopeView extends View {
         }
         canvas.save();
         canvas.clipRect(plot);
-        canvas.drawPoints(xyScatter, 0, count * 2, xyGlowPaint);
-        canvas.drawPoints(xyScatter, 0, count * 2, xyCorePaint);
+        drawXyPolyline(canvas, count, false);
         canvas.restore();
         notifyAnalysis(sampleRate, channels, true, -120.0f, 0.0f);
     }
 
+    private void drawXyFromCache(Canvas canvas) {
+        if (xyFrameCache == null || xyPhosphorCanvas == null) {
+            return;
+        }
+        int frameIndex = xyFrameCache.frameIndexAt(playbackPositionUs);
+        long now = SystemClock.uptimeMillis();
+        if (frameIndex == xyCachedFrameIndex) {
+            drawXyPhosphor(canvas);
+            return;
+        }
+        float halfX = xyPhosphorW / 2.0f - dp(2);
+        float halfY = xyPhosphorH / 2.0f - dp(2);
+        xyFrameCache.setTransform(xyPhosphorW / 2.0f, xyPhosphorH / 2.0f,
+                gain * zoomX * halfX, gain * zoomY * halfY, dp(xyPixelSizeDp),
+                xySwap, xyMirrorX, xyMirrorY, xyPixelMode);
+        xyFrameCache.start();
+        xyFrameCache.requestFrame(frameIndex);
+        int maxPoints = xyPointLimit > 0 ? xyPointLimit : 16384;
+        ensureXyScatter(maxPoints);
+        int points = xyFrameCache.copyFrame(frameIndex, xyScatter, maxPoints);
+        if (points <= 0) {
+            fadeXyPhosphor(now);
+            drawXyPhosphor(canvas);
+            return;
+        }
+        int jump = xyCachedFrameIndex < 0 ? Integer.MAX_VALUE
+                : frameIndex - xyCachedFrameIndex;
+        boolean restart = jump != 1;
+        boolean bigJump = jump < 0 || jump > 8;
+        if (bigJump) {
+            clearXyPhosphor();
+            xyLastFadeAt = now;
+        } else {
+            fadeXyPhosphor(now);
+        }
+        drawXyPolyline(xyPhosphorCanvas, points, !restart && xyHasLastPoint);
+        xyLastPointX = xyScatter[(points - 1) * 2];
+        xyLastPointY = xyScatter[(points - 1) * 2 + 1];
+        xyHasLastPoint = true;
+        xyCachedFrameIndex = frameIndex;
+        drawXyPhosphor(canvas);
+        notifyAnalysis(xyFrameCache.getSampleRate(), xyFrameCache.getChannels(),
+                true, xyFrameCache.getLastPeakDb(), 0.0f);
+    }
+
     private void drawXy(Canvas canvas, int sampleRate, int channels) {
+        if (xyPreRender && xyFrameCache != null && pcmFileSource != null) {
+            drawXyFromCache(canvas);
+            return;
+        }
         if (pipeline == null || sampleRate <= 0) {
             drawNoSignal(canvas);
             return;
@@ -2275,6 +2393,9 @@ public final class ScopeView extends View {
         float halfY = xyPhosphorH / 2.0f - dp(2);
         float cx = xyPhosphorW / 2.0f;
         float cy = xyPhosphorH / 2.0f;
+        float gainX = gain * zoomX * halfX;
+        float gainY = gain * zoomY * halfY;
+        float cell = dp(xyPixelSizeDp);
         for (int k = 0; k < count; k++) {
             int i = context + k;
             int idx = i * channels;
@@ -2302,10 +2423,9 @@ public final class ScopeView extends View {
             if (xyMirrorY) {
                 yv = -yv;
             }
-            float px = cx + xv * gain * zoomX * halfX;
-            float py = cy - yv * gain * zoomY * halfY;
+            float px = cx + xv * gainX;
+            float py = cy - yv * gainY;
             if (xyPixelMode) {
-                float cell = dp(xyPixelSizeDp);
                 px = Math.round(px / cell) * cell;
                 py = Math.round(py / cell) * cell;
             }
@@ -2327,15 +2447,21 @@ public final class ScopeView extends View {
             startIndex = count - 1;
         }
         int pointCount = count - startIndex;
+        if (xyPointLimit > 0 && pointCount > xyPointLimit) {
+            startIndex = count - xyPointLimit;
+            pointCount = xyPointLimit;
+        }
         ensureXyScatter(pointCount);
         for (int p = 0; p < pointCount; p++) {
             xyScatter[p * 2] = xyPointX[startIndex + p];
             xyScatter[p * 2 + 1] = xyPointY[startIndex + p];
         }
-        if (xyPhosphorCanvas != null) {
-            // Scatter plot: no segments between successive samples.
-            xyPhosphorCanvas.drawPoints(xyScatter, 0, pointCount * 2, xyGlowPaint);
-            xyPhosphorCanvas.drawPoints(xyScatter, 0, pointCount * 2, xyCorePaint);
+        if (xyPhosphorCanvas != null && pointCount > 0) {
+            drawXyPolyline(xyPhosphorCanvas, pointCount,
+                    !forceStart && xyHasLastPoint);
+            xyLastPointX = xyScatter[(pointCount - 1) * 2];
+            xyLastPointY = xyScatter[(pointCount - 1) * 2 + 1];
+            xyHasLastPoint = true;
         }
         drawXyPhosphor(canvas);
 
@@ -2375,6 +2501,47 @@ public final class ScopeView extends View {
         if (xyScatter.length < needed) {
             xyScatter = new float[needed];
         }
+    }
+
+    private void drawXyPolyline(Canvas canvas, int pointCount, boolean includePrevious) {
+        for (Path path : xyBrightnessPaths) {
+            path.reset();
+        }
+        float scale = dp(xyBrightness);
+        if (includePrevious && xyHasLastPoint) {
+            addXySegment(xyLastPointX, xyLastPointY,
+                    xyScatter[0], xyScatter[1], scale);
+        }
+        for (int p = 1; p < pointCount; p++) {
+            addXySegment(xyScatter[(p - 1) * 2], xyScatter[(p - 1) * 2 + 1],
+                    xyScatter[p * 2], xyScatter[p * 2 + 1], scale);
+        }
+        for (int b = 0; b < xyBrightnessPaths.length; b++) {
+            Path path = xyBrightnessPaths[b];
+            if (path.isEmpty()) continue;
+            int alpha = Math.round(255.0f * b / (xyBrightnessPaths.length - 1));
+            xyCorePaint.setAlpha(alpha);
+            canvas.drawPath(path, xyCorePaint);
+        }
+        xyCorePaint.setAlpha(150);
+    }
+
+    private void addXySegment(float x1, float y1, float x2, float y2, float scale) {
+        float dx = x2 - x1;
+        float dy = y2 - y1;
+        float length = (float) Math.hypot(dx, dy);
+        float factor = scale / (length + scale);
+        if (factor > 1.0f) factor = 1.0f;
+        if (factor < 0.06f) factor = 0.06f;
+        float normalized = (factor - 0.06f) / 0.94f;
+        int bucket = Math.round(normalized * (xyBrightnessPaths.length - 1));
+        if (bucket < 0) bucket = 0;
+        if (bucket >= xyBrightnessPaths.length) {
+            bucket = xyBrightnessPaths.length - 1;
+        }
+        Path path = xyBrightnessPaths[bucket];
+        path.moveTo(x1, y1);
+        path.lineTo(x2, y2);
     }
 
     private void appendXySegment(Path path, float[] xs, float[] ys, int count, int j) {
@@ -2446,6 +2613,7 @@ public final class ScopeView extends View {
         if (xyPhosphorCanvas != null) {
             xyPhosphorCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
         }
+        xyHasLastPoint = false;
     }
 
     private void drawXyPhosphor(Canvas canvas) {
@@ -2497,7 +2665,7 @@ public final class ScopeView extends View {
             modeName = "XT";
         }
         StringBuilder sb = new StringBuilder(1 << 20);
-        sb.append("# AudioVisualizer 1.1 data export\n");
+        sb.append("# AudioVisualizer 1.3 data export\n");
         sb.append("# generated=")
                 .append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()))
                 .append("\n");
@@ -2899,6 +3067,10 @@ public final class ScopeView extends View {
                     if (stereo == 1 && smoothR[b] > dbR) dbR = smoothR[b];
                 }
             }
+            float densityOffset = SpectrumWorker.waterfallDensityOffset(
+                    (f0 + f1) * 0.5f, fftSize);
+            dbL += densityOffset;
+            dbR += densityOffset;
             int red = historyLevel(dbL, floor);
             int green = historyLevel(dbR, floor);
             specHistoryRow[x] = Color.rgb(red, green, 0);
@@ -3458,6 +3630,8 @@ public final class ScopeView extends View {
     }
 
     private void resetXyState() {
+        xyHasLastPoint = false;
+        xyCachedFrameIndex = -1;
         xyNextFrame = -1L;
         xyGeneration = -1;
         xyRate = 0;
@@ -3482,6 +3656,9 @@ public final class ScopeView extends View {
 
     @Override
     protected void onDetachedFromWindow() {
+        if (xyFrameCache != null) {
+            xyFrameCache.stop();
+        }
         if (spectrumWorker != null) {
             spectrumWorker.stop();
             spectrumWorker = null;

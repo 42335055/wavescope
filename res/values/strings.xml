@@ -7,6 +7,7 @@
     <string name="source_mic">麦克风</string>
     <string name="source_media">媒体音频</string>
     <string name="source_image_audio">图生声</string>
+    <string name="source_sound_image">声生图</string>
     <string name="mode_xt">XT 时域</string>
     <string name="mode_xy">XY 相图</string>
     <string name="mode_fft">FFT 频谱</string>

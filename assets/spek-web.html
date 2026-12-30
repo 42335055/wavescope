@@ -1,0 +1,623 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>声生图 · 频谱查看器</title>
+<style>
+  :root{--bg:#070b0f;--panel:#0d141a;--line:#1d2b36;--text:#d8e4ea;--muted:#7f96a3;--cyan:#58e0d0;--amber:#ffb454}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  body{display:flex;flex-direction:column;overflow:hidden}
+  header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,#0d151c,#090f14);flex:0 0 auto;flex-wrap:wrap}
+  .brand{font-weight:700;letter-spacing:.12em;font-size:15px;color:var(--cyan)}
+  .brand small{display:block;font-size:9px;letter-spacing:.16em;color:var(--muted);font-weight:400;margin-top:2px}
+  .spacer{flex:1}
+  button,label.btn,select{background:#111c24;color:var(--text);border:1px solid #29404d;border-radius:7px;padding:7px 11px;font-size:12px;cursor:pointer}
+  button:hover,label.btn:hover{border-color:var(--cyan);color:var(--cyan)}
+  button.primary{background:#123b3b;border-color:#2b6863;color:#bff7ef}
+  select{padding:6px 8px}
+  #status{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:32vw}
+  main{position:relative;flex:1;min-height:0;padding:8px 10px 4px}
+  #wrap{position:relative;width:100%;height:100%;min-height:220px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#05080b}
+  canvas{display:block;width:100%;height:100%;touch-action:none}
+  #drop{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;color:var(--muted);pointer-events:none}
+  #drop b{color:var(--text);font-size:15px;font-weight:500}
+  #drop span{font-size:11px}
+  #drop.hide{display:none}
+  footer{flex:0 0 auto;display:flex;gap:10px;align-items:center;padding:5px 14px 8px;font-size:10px;color:var(--muted);flex-wrap:wrap}
+  footer .k{color:#a9c0cb}
+  .pill{border:1px solid #21313c;border-radius:10px;padding:2px 7px}
+  #cursorInfo{color:var(--cyan);font-family:ui-monospace,Menlo,Consolas,monospace}
+  @media(max-width:600px){header{gap:6px;padding:8px 10px}.brand{font-size:13px}#status{display:none}button,label.btn,select{font-size:11px;padding:6px 8px}main{padding:6px}footer{font-size:9px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">声生图<small>SOUND → IMAGE</small></div>
+  <div class="spacer"></div>
+  <span id="status">等待文件</span>
+  <label class="btn primary" for="file">打开音频</label>
+  <input id="file" type="file" accept="audio/*,.wav,.flac,.mp3,.m4a,.ogg,.opus" hidden>
+  <select id="fft" title="FFT 点数"><option value="1024">FFT 1024</option><option value="2048" selected>FFT 2048</option><option value="4096">FFT 4096</option><option value="8192">FFT 8192</option></select>
+  <button id="reset" title="双击画布也可复位">复位</button>
+  <button id="save">导出 PNG</button>
+</header>
+<main>
+  <div id="wrap">
+    <canvas id="cv"></canvas>
+    <div id="drop"><b>把音频拖到这里，或点“打开音频”</b><span>支持 WAV / FLAC / MP3 / M4A / OGG</span><span>滚轮/双指缩放 · 拖动平移 · 双击复位</span></div>
+  </div>
+</main>
+<footer>
+  <span class="k">时间</span><span id="cursorInfo">--:--.--- / --</span>
+  <span class="pill" id="fileInfo">未加载</span>
+  <span class="spacer"></span>
+  <span>声生图 · clean-room Canvas/Web Audio spectrogram</span>
+</footer>
+<script>
+(() => {
+  'use strict';
+  const $ = s => document.querySelector(s);
+  const cv = $('#cv'), ctx = cv.getContext('2d');
+  const wrap = $('#wrap'), drop = $('#drop'), statusEl = $('#status');
+  const fileInfo = $('#fileInfo'), cursorInfo = $('#cursorInfo');
+  const fftSel = $('#fft');
+
+  let audio = null;                 // {mono, rate, duration, channels, name}
+  let spec = null;                  // {canvas, cols, rows, fft, rate, nyq}
+  let view = {t0:0,t1:1,f0:0,f1:1};
+  let layout = {l:58,r:14,t:16,b:34,w:1,h:1};
+  let busy = false;
+  let pointer = null;
+  let cursor = null;
+  let touches = new Map();
+  let pinch = null;
+  let detail = null;
+  let cache = null;
+  let detailToken = 0;
+  let detailTimer = 0;
+
+  const palette = [
+    [0,0,0],[12,4,24],[34,8,54],[70,10,80],[112,16,88],
+    [152,34,78],[190,62,58],[222,102,42],[244,154,48],[255,208,92],[255,246,190]
+  ];
+  function colorAt(t){
+    t = Math.max(0, Math.min(1, t));
+    const x = t * (palette.length - 1);
+    const i = Math.min(palette.length - 2, Math.floor(x));
+    const f = x - i, a = palette[i], b = palette[i+1];
+    return [a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f, a[2]+(b[2]-a[2])*f];
+  }
+
+  function resize(){
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    const w = Math.max(1, Math.floor(wrap.clientWidth));
+    const h = Math.max(1, Math.floor(wrap.clientHeight));
+    cv.width = Math.floor(w*dpr); cv.height = Math.floor(h*dpr);
+    cv.style.width = w+'px'; cv.style.height = h+'px';
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    layout.l = w < 520 ? 52 : 66;
+    layout.r = 12; layout.t = 14; layout.b = 38;
+    layout.w = Math.max(20, w - layout.l - layout.r);
+    layout.h = Math.max(20, h - layout.t - layout.b);
+    detail = null; detailToken++;
+    draw();
+    if (audio) scheduleDetail(240);
+  }
+
+  function fmtTime(s){
+    if (!isFinite(s)) s = 0;
+    const m = Math.floor(s/60), sec = s - m*60;
+    return String(m).padStart(2,'0') + ':' + sec.toFixed(3).padStart(6,'0');
+  }
+  function fmtTimeTick(s, step){
+    const m = Math.floor(s/60), sec = s - m*60;
+    if (step >= 1) return String(m).padStart(2,'0') + ':' + String(Math.floor(sec)).padStart(2,'0');
+    if (step >= .1) return String(m).padStart(2,'0') + ':' + sec.toFixed(1).padStart(4,'0');
+    return String(m).padStart(2,'0') + ':' + sec.toFixed(3).padStart(6,'0');
+  }
+
+  function fmtFreq(hz, step){
+    const st = Math.abs(step || 0);
+    if (hz >= 1000000){
+      const m = hz/1000000;
+      return m.toFixed(st >= 100000 ? 0 : st >= 10000 ? 1 : 2) + 'M';
+    }
+    if (hz >= 1000){
+      const k = hz/1000;
+      let dec;
+      if (st >= 1000) dec = 0;
+      else if (st >= 100) dec = 1;
+      else if (st >= 10) dec = 2;
+      else if (st >= 1) dec = 3;
+      else dec = 4;
+      return k.toFixed(dec) + 'k';
+    }
+    let dec;
+    if (st >= 1) dec = 0;
+    else if (st >= .1) dec = 1;
+    else if (st >= .01) dec = 2;
+    else dec = 3;
+    return hz.toFixed(dec);
+  }
+
+  function niceStep(span, target){
+    if (!(span > 0)) return 1;
+    const raw = span / Math.max(2, target);
+    const p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const n = raw / p;
+    const step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+    return step * p;
+  }
+
+  function draw(){
+    const w = cv.clientWidth, h = cv.clientHeight;
+    ctx.clearRect(0,0,w,h);
+    ctx.fillStyle = '#05080b'; ctx.fillRect(0,0,w,h);
+    if (!spec || !audio){ return; }
+    const x0 = layout.l, y0 = layout.t, pw = layout.w, ph = layout.h;
+    // source crop
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    let painted = false;
+    if (cache && cache.canvas && cache.view){
+      const o = cache.view, c = cache.canvas;
+      const ix0 = Math.max(view.t0, o.t0), ix1 = Math.min(view.t1, o.t1);
+      const iy0 = Math.max(view.f0, o.f0), iy1 = Math.min(view.f1, o.f1);
+      if (ix1 > ix0 && iy1 > iy0){
+        const sx0 = (ix0-o.t0)/(o.t1-o.t0)*c.width;
+        const sx1 = (ix1-o.t0)/(o.t1-o.t0)*c.width;
+        const sy0 = (o.f1-iy1)/(o.f1-o.f0)*c.height;
+        const sy1 = (o.f1-iy0)/(o.f1-o.f0)*c.height;
+        const dx0 = x0 + (ix0-view.t0)/(view.t1-view.t0)*pw;
+        const dx1 = x0 + (ix1-view.t0)/(view.t1-view.t0)*pw;
+        const dy0 = y0 + (view.f1-iy1)/(view.f1-view.f0)*ph;
+        const dy1 = y0 + (view.f1-iy0)/(view.f1-view.f0)*ph;
+        ctx.drawImage(c, sx0, sy0, Math.max(.01,sx1-sx0), Math.max(.01,sy1-sy0),
+                      dx0, dy0, Math.max(.01,dx1-dx0), Math.max(.01,dy1-dy0));
+        painted = true;
+      }
+    }
+    if (!painted){
+      const sx0 = view.t0 / audio.duration * spec.cols;
+      const sx1 = view.t1 / audio.duration * spec.cols;
+      const sy0 = (1 - view.f1 / spec.nyq) * spec.rows;
+      const sy1 = (1 - view.f0 / spec.nyq) * spec.rows;
+      ctx.drawImage(spec.canvas, sx0, sy0, Math.max(0.01,sx1-sx0),
+                    Math.max(0.01,sy1-sy0), x0, y0, pw, ph);
+    }
+
+    // left / bottom rulers
+    ctx.fillStyle = '#0a1015';
+    ctx.fillRect(0, y0, x0, ph);
+    ctx.fillRect(x0, y0+ph, pw, layout.b);
+    ctx.strokeStyle = '#22343f'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x0+.5,y0); ctx.lineTo(x0+.5,y0+ph+layout.b); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x0,y0+ph+.5); ctx.lineTo(x0+pw,y0+ph+.5); ctx.stroke();
+    ctx.fillStyle = '#627b88';
+    ctx.font = '9px ui-monospace,Menlo,Consolas,monospace';
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText('Hz', x0-7, y0+8);
+    ctx.textAlign = 'right'; ctx.textBaseline = 'bottom';
+    ctx.fillText('TIME', x0+pw-4, y0+ph+layout.b-4);
+
+    // grid + axes. Do not clip here: the tick labels live in the left and
+    // bottom rulers, outside the plot rectangle, and must remain visible.
+    ctx.save();
+    ctx.strokeStyle = 'rgba(130,170,185,.16)'; ctx.lineWidth = 1;
+    const tspan = view.t1 - view.t0;
+    const tstep = niceStep(tspan, w < 520 ? 4 : 7);
+    ctx.fillStyle = '#8fa8b5'; ctx.font = '10px ui-monospace,Menlo,Consolas,monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (let t = Math.ceil(view.t0/tstep)*tstep; t <= view.t1 + 1e-9; t += tstep){
+      const x = x0 + (t-view.t0)/tspan*pw;
+      ctx.strokeStyle = 'rgba(120,160,175,.13)';
+      ctx.beginPath(); ctx.moveTo(x,y0); ctx.lineTo(x,y0+ph); ctx.stroke();
+      ctx.strokeStyle = '#4e6875';
+      ctx.beginPath(); ctx.moveTo(x,y0+ph); ctx.lineTo(x,y0+ph+5); ctx.stroke();
+      if (x <= x0+16){
+        ctx.textAlign = 'left';
+        ctx.fillText(fmtTimeTick(t,tstep), x0+3, y0+ph+8);
+        ctx.textAlign = 'center';
+      } else if (x < x0+pw-16) {
+        ctx.fillText(fmtTimeTick(t,tstep), x, y0+ph+8);
+      }
+    }
+    const fspan = view.f1 - view.f0;
+    const fstep = niceStep(fspan, h < 420 ? 4 : 6);
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    for (let f = Math.ceil(view.f0/fstep)*fstep; f <= view.f1 + 1e-9; f += fstep){
+      const y = y0 + ph - (f-view.f0)/fspan*ph;
+      ctx.strokeStyle = 'rgba(120,160,175,.13)';
+      ctx.beginPath(); ctx.moveTo(x0,y); ctx.lineTo(x0+pw,y); ctx.stroke();
+      ctx.strokeStyle = '#4e6875';
+      ctx.beginPath(); ctx.moveTo(x0-5,y); ctx.lineTo(x0,y); ctx.stroke();
+      if (y > y0+4 && y < y0+ph-4) {
+        const yy = Math.max(y0+7, Math.min(y0+ph-7, y));
+        ctx.fillText(fmtFreq(f, fstep), x0-9, yy);
+      }
+    }
+    ctx.restore();
+
+    // border
+    ctx.strokeStyle = '#22343f'; ctx.lineWidth = 1;
+    ctx.strokeRect(x0+.5,y0+.5,pw-1,ph-1);
+
+    // cursor
+    if (cursor && cursor.x >= x0 && cursor.x <= x0+pw && cursor.y >= y0 && cursor.y <= y0+ph){
+      const t = view.t0 + (cursor.x-x0)/pw*tspan;
+      const f = view.f0 + (y0+ph-cursor.y)/ph*fspan;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(88,224,208,.55)'; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(cursor.x,y0); ctx.lineTo(cursor.x,y0+ph); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x0,cursor.y); ctx.lineTo(x0+pw,cursor.y); ctx.stroke();
+      ctx.restore();
+      cursorInfo.textContent = fmtTime(t).slice(0,-1) + ' / ' + fmtFreq(f, fspan/1000) + 'Hz';
+    } else {
+      cursorInfo.textContent = '--:--.--- / --';
+    }
+  }
+
+  function setBusy(b, msg){
+    busy = b;
+    statusEl.textContent = msg;
+  }
+
+  function fft(re, im){
+    const n = re.length;
+    let j = 0;
+    for (let i=1;i<n;i++){
+      let bit = n >> 1;
+      while (j & bit){ j ^= bit; bit >>= 1; }
+      j ^= bit;
+      if (i < j){ let t=re[i]; re[i]=re[j]; re[j]=t; t=im[i]; im[i]=im[j]; im[j]=t; }
+    }
+    for (let len=2;len<=n;len<<=1){
+      const ang = -2*Math.PI/len;
+      const wr = Math.cos(ang), wi = Math.sin(ang);
+      const half = len >> 1;
+      for (let st=0;st<n;st+=len){
+        let cr=1, ci=0;
+        for (let k=st;k<st+half;k++){
+          const l=k+half;
+          const vr=re[l]*cr-im[l]*ci, vi=re[l]*ci+im[l]*cr;
+          re[l]=re[k]-vr; im[l]=im[k]-vi;
+          re[k]+=vr; im[k]+=vi;
+          const nr=cr*wr-ci*wi; ci=cr*wi+ci*wr; cr=nr;
+        }
+      }
+    }
+  }
+
+  function nextFrame(){ return new Promise(r => setTimeout(r, 0)); }
+
+  function scheduleDetail(delay=120){
+    if (!audio || !spec) return;
+    clearTimeout(detailTimer);
+    const token = ++detailToken;
+    detailTimer = setTimeout(() => renderDetail(token), delay);
+  }
+
+  async function renderDetail(token){
+    if (!audio || !spec || busy) return;
+    const snap = {t0:view.t0,t1:view.t1,f0:view.f0,f1:view.f1};
+    const cols = Math.max(256, Math.min(2048, Math.round(layout.w*1.5)));
+    const rows = Math.max(128, Math.min(1024, Math.round(layout.h*1.5)));
+    const n = spec.fft, rate = audio.rate, mono = audio.mono;
+    const win = new Float32Array(n);
+    let wsum = 0;
+    for (let i=0;i<n;i++){ const v=.5-.5*Math.cos(2*Math.PI*i/(n-1)); win[i]=v; wsum+=v; }
+    const re = new Float32Array(n), im = new Float32Array(n);
+    const out = document.createElement('canvas');
+    out.width = cols; out.height = rows;
+    const ox = out.getContext('2d');
+    const img = ox.createImageData(cols, rows);
+    const data = img.data;
+    const binHz = rate/n, maxBin = n/2, floor = -100, ceil = 0;
+    const tspan = Math.max(1e-9, snap.t1-snap.t0);
+    const fspan = Math.max(1e-9, snap.f1-snap.f0);
+    statusEl.textContent = '高精度渲染…';
+    for (let c=0;c<cols;c++){
+      if (token !== detailToken || !audio || !spec) return;
+      const t = snap.t0 + (c+0.5)/cols*tspan;
+      const start = Math.max(0, Math.min(mono.length-n, Math.floor(t*rate - n/2)));
+      for (let i=0;i<n;i++){
+        const v = start+i < mono.length ? mono[start+i] : 0;
+        re[i]=v*win[i]; im[i]=0;
+      }
+      fft(re,im);
+      for (let y=0;y<rows;y++){
+        const f = snap.f1 - y/(rows-1)*fspan;
+        let pos = f/binHz;
+        let b0 = Math.max(0, Math.min(maxBin, Math.floor(pos)));
+        let b1 = Math.min(maxBin, b0+1);
+        let fr = pos-b0;
+        const ar = re[b0]*(1-fr)+re[b1]*fr;
+        const ai = im[b0]*(1-fr)+im[b1]*fr;
+        let mag = Math.sqrt(ar*ar+ai*ai);
+        const norm = (b0===0 || b0===maxBin) ? 1 : 2;
+        let db = 20*Math.log10(Math.max(mag*norm/Math.max(1,wsum),1e-7));
+        if (db < floor) db = floor; if (db > ceil) db = ceil;
+        let v = Math.pow(Math.max(0,Math.min(1,(db-floor)/(ceil-floor))),1.35);
+        const col = colorAt(v);
+        const o = (y*cols+c)*4;
+        data[o]=col[0]; data[o+1]=col[1]; data[o+2]=col[2]; data[o+3]=255;
+      }
+      if ((c & 7) === 0){
+        ox.putImageData(img,0,0);
+        if (token === detailToken) draw();
+        await nextFrame();
+      }
+    }
+    if (token !== detailToken) return;
+    ox.putImageData(img,0,0);
+    detail = null;
+    cache = {canvas:out, view:snap};
+    statusEl.textContent = '就绪 · 高精度';
+    draw();
+  }
+
+  async function build(){
+    if (!audio) return;
+    detail = null; cache = null; detailToken++;
+    const fftN = parseInt(fftSel.value, 10);
+    const n = fftN;
+    const dur = audio.duration;
+    const cols = Math.max(256, Math.min(4096, Math.round(dur * 180)));
+    const rows = Math.max(256, Math.min(512, Math.round(layout.h * 1.8)));
+    const rate = audio.rate, nyq = rate/2;
+    const mono = audio.mono;
+    const win = new Float32Array(n);
+    let wsum = 0;
+    for (let i=0;i<n;i++){ const v=.5-.5*Math.cos(2*Math.PI*i/(n-1)); win[i]=v; wsum+=v; }
+    const re = new Float32Array(n), im = new Float32Array(n);
+    const out = document.createElement('canvas');
+    out.width = cols; out.height = rows;
+    const octx = out.getContext('2d');
+    const img = octx.createImageData(cols, rows);
+    const data = img.data;
+    const hop = mono.length / cols;
+    const binHz = rate / n;
+    const maxBin = n/2;
+    const floor = -100, ceil = 0;
+    setBusy(true, '分析中 0%');
+    const t0 = performance.now();
+    for (let c=0;c<cols;c++){
+      const start = Math.max(0, Math.min(mono.length-n, Math.floor(c*hop - n/2)));
+      for (let i=0;i<n;i++){
+        const v = start+i < mono.length ? mono[start+i] : 0;
+        re[i]=v*win[i]; im[i]=0;
+      }
+      fft(re,im);
+      for (let y=0;y<rows;y++){
+        const f = nyq * (1 - y/(rows-1));
+        let pos = f / binHz;
+        let b0 = Math.max(0, Math.min(maxBin, Math.floor(pos)));
+        let b1 = Math.min(maxBin, b0+1);
+        let fr = pos - b0;
+        const ar = re[b0]*(1-fr)+re[b1]*fr;
+        const ai = im[b0]*(1-fr)+im[b1]*fr;
+        let mag = Math.sqrt(ar*ar+ai*ai);
+        const norm = (b0===0 || b0===maxBin) ? 1 : 2;
+        const amp = mag*norm/Math.max(1,wsum);
+        let db = 20*Math.log10(Math.max(amp,1e-7));
+        if (db < floor) db = floor; if (db > ceil) db = ceil;
+        let v = (db-floor)/(ceil-floor);
+        v = Math.pow(Math.max(0,Math.min(1,v)), 1.35);
+        const col = colorAt(v);
+        const o = (y*cols+c)*4;
+        data[o]=col[0]; data[o+1]=col[1]; data[o+2]=col[2]; data[o+3]=255;
+      }
+      if ((c & 15) === 0){
+        octx.putImageData(img,0,0);
+        draw();
+        const pct = Math.round((c+1)/cols*100);
+        setBusy(true, '分析中 '+pct+'%');
+        await nextFrame();
+      }
+    }
+    octx.putImageData(img,0,0);
+    spec = {canvas:out, cols, rows, fft:n, rate, nyq};
+    view = {t0:0,t1:dur,f0:0,f1:nyq};
+    cache = {canvas:out, view:{...view}};
+    drop.classList.add('hide');
+    setBusy(false, '就绪 · ' + ((performance.now()-t0)/1000).toFixed(1)+'s');
+    draw();
+  }
+
+  async function openFile(file){
+    if (!file) return;
+    if (busy) return;
+    setBusy(true, '解码 ' + file.name);
+    try{
+      const ab = await file.arrayBuffer();
+      const ctxAudio = new (window.AudioContext || window.webkitAudioContext)();
+      const buf = await ctxAudio.decodeAudioData(ab);
+      const ch = buf.numberOfChannels;
+      const len = buf.length;
+      const mono = new Float32Array(len);
+      for (let c=0;c<ch;c++){
+        const d = buf.getChannelData(c);
+        for (let i=0;i<len;i++) mono[i] += d[i]/ch;
+      }
+      audio = {mono, rate:buf.sampleRate, duration:buf.duration, channels:ch, name:file.name};
+      fileInfo.textContent = file.name + ' · ' + buf.sampleRate+'Hz · '+ch+'ch · '+buf.duration.toFixed(2)+'s';
+      try{ await ctxAudio.close(); }catch(e){}
+      await build();
+    }catch(e){
+      console.error(e);
+      setBusy(false, '解码失败：' + (e && e.message ? e.message : '不支持的格式'));
+    }
+  }
+
+  // pointer interactions: single-finger pan, two-finger anchored zoom
+  function canvasPos(e){
+    const r = cv.getBoundingClientRect();
+    return {x:e.clientX-r.left, y:e.clientY-r.top};
+  }
+  function dataAt(p){
+    return {
+      t: view.t0 + (p.x-layout.l)/layout.w*(view.t1-view.t0),
+      f: view.f0 + (layout.t+layout.h-p.y)/layout.h*(view.f1-view.f0)
+    };
+  }
+  function startPinch(){
+    if (!spec || touches.size < 2) return;
+    const pts = Array.from(touches.entries()).slice(0,2);
+    const p1 = pts[0][1], p2 = pts[1][1];
+    const d1 = dataAt(p1), d2 = dataAt(p2);
+    const adx = Math.abs(p2.x-p1.x), ady = Math.abs(p2.y-p1.y);
+    // If the fingers are nearly on a vertical/horizontal line, lock the
+    // gesture to that axis. The untouched axis keeps the view it had when
+    // the gesture started; only the axis under the fingers is scaled.
+    let axis = 'both';
+    if (adx < ady * 0.35) axis = 'v';
+    else if (ady < adx * 0.35) axis = 'h';
+    pinch = {
+      id1:pts[0][0], id2:pts[1][0],
+      t1:d1.t, t2:d2.t, f1:d1.f, f2:d2.f,
+      axis,
+      baseT0:view.t0, baseT1:view.t1,
+      baseF0:view.f0, baseF1:view.f1
+    };
+    pointer = null;
+  }
+  function applyPinch(){
+    if (!pinch || !touches.has(pinch.id1) || !touches.has(pinch.id2)) return;
+    const p1 = touches.get(pinch.id1), p2 = touches.get(pinch.id2);
+    let t0=pinch.baseT0, t1=pinch.baseT1, f0=pinch.baseF0, f1=pinch.baseF1;
+    if (pinch.axis !== 'v'){
+      const dx = p2.x-p1.x;
+      if (Math.abs(dx) > 4){
+        const span = (pinch.t2-pinch.t1) * layout.w / dx;
+        if (span > 0.005 && span < audio.duration*4){
+          t0 = pinch.t1 - (p1.x-layout.l)/layout.w*span;
+          t1 = t0 + span;
+        }
+      }
+    }
+    if (pinch.axis !== 'h'){
+      const dy = p2.y-p1.y;
+      if (Math.abs(dy) > 4){
+        const span = -(pinch.f2-pinch.f1) * layout.h / dy;
+        if (span > 20 && span <= spec.nyq*4){
+          f0 = pinch.f1 - (layout.h-(p1.y-layout.t))/layout.h*span;
+          f1 = f0 + span;
+        }
+      }
+    }
+    if (t0 < 0){ t1 -= t0; t0 = 0; }
+    if (t1 > audio.duration){ const d=t1-audio.duration; t0-=d; t1=audio.duration; }
+    if (f0 < 0){ f1 -= f0; f0 = 0; }
+    if (f1 > spec.nyq){ const d=f1-spec.nyq; f0-=d; f1=spec.nyq; }
+    if (t1-t0 < 0.005){ t1=t0+0.005; }
+    if (f1-f0 < 20){ f1=f0+20; }
+    view = {t0:Math.max(0,t0),t1:Math.min(audio.duration,t1),
+            f0:Math.max(0,f0),f1:Math.min(spec.nyq,f1)};
+  }
+
+  cv.addEventListener('pointerdown', e => {
+    if (!spec) return;
+    cv.setPointerCapture(e.pointerId);
+    touches.set(e.pointerId, canvasPos(e));
+    cursor = canvasPos(e);
+    if (touches.size === 1){
+      pointer = {x:e.clientX, y:e.clientY, view:{...view}};
+      pinch = null;
+    } else if (touches.size === 2){
+      startPinch();
+    }
+    draw();
+  });
+  cv.addEventListener('pointermove', e => {
+    const p = canvasPos(e);
+    cursor = p;
+    if (touches.has(e.pointerId)) touches.set(e.pointerId, p);
+    if (pinch){
+      applyPinch();
+      draw();
+      scheduleDetail(60);
+    } else if (pointer && spec){
+      const dx = e.clientX - pointer.x, dy = e.clientY - pointer.y;
+      const tspan = pointer.view.t1 - pointer.view.t0;
+      const fspan = pointer.view.f1 - pointer.view.f0;
+      let t0 = pointer.view.t0 - dx/layout.w*tspan;
+      let t1 = pointer.view.t1 - dx/layout.w*tspan;
+      let f0 = pointer.view.f0 + dy/layout.h*fspan;
+      let f1 = pointer.view.f1 + dy/layout.h*fspan;
+      if (t0 < 0){ t1-=t0; t0=0; }
+      if (t1 > audio.duration){ const d=t1-audio.duration; t0-=d; t1=audio.duration; }
+      if (f0 < 0){ f1-=f0; f0=0; }
+      if (f1 > spec.nyq){ const d=f1-spec.nyq; f0-=d; f1=spec.nyq; }
+      view = {t0:Math.max(0,t0),t1:Math.min(audio.duration,t1),f0:Math.max(0,f0),f1:Math.min(spec.nyq,f1)};
+      draw();
+      scheduleDetail(60);
+    } else {
+      draw();
+    }
+  });
+  function endPointer(e){
+    touches.delete(e.pointerId);
+    if (pinch && (!touches.has(pinch.id1) || !touches.has(pinch.id2))){
+      pinch = null;
+      scheduleDetail(30);
+    }
+    if (touches.size === 0) pointer = null;
+    try{ cv.releasePointerCapture(e.pointerId); }catch(_){}
+  }
+  cv.addEventListener('pointerup', endPointer);
+  cv.addEventListener('pointercancel', endPointer);
+  cv.addEventListener('pointerleave', () => { if (!pinch) { cursor = null; draw(); } });
+  cv.addEventListener('wheel', e => {
+    if (!spec) return;
+    e.preventDefault();
+    const p = canvasPos(e);
+    const t = view.t0 + (p.x-layout.l)/layout.w*(view.t1-view.t0);
+    const f = view.f0 + (layout.t+layout.h-p.y)/layout.h*(view.f1-view.f0);
+    const factor = e.deltaY > 0 ? 1.25 : .8;
+    let t0 = t - (t-view.t0)*factor, t1 = t + (view.t1-t)*factor;
+    let f0 = f - (f-view.f0)*factor, f1 = f + (view.f1-f)*factor;
+    const minT = Math.min(audio.duration, .01);
+    if (t1-t0 < minT){ const mid=(t0+t1)/2; t0=mid-minT/2; t1=mid+minT/2; }
+    if (t0 < 0){ t1-=t0; t0=0; } if (t1 > audio.duration){ const d=t1-audio.duration; t0-=d; t1=audio.duration; }
+    if (f1-f0 < 20){ const mid=(f0+f1)/2; f0=mid-10; f1=mid+10; }
+    if (f0 < 0){ f1-=f0; f0=0; } if (f1 > spec.nyq){ const d=f1-spec.nyq; f0-=d; f1=spec.nyq; }
+    view = {t0:Math.max(0,t0),t1:Math.min(audio.duration,t1),f0:Math.max(0,f0),f1:Math.min(spec.nyq,f1)};
+    draw();
+    scheduleDetail(100);
+  }, {passive:false});
+  cv.addEventListener('dblclick', () => {
+    if (!spec) return;
+    detail = null; detailToken++;
+    view = {t0:0,t1:audio.duration,f0:0,f1:spec.nyq};
+    draw();
+    scheduleDetail(200);
+  });
+
+  $('#file').addEventListener('change', e => {
+    const f = e.target.files && e.target.files[0];
+    if (f) openFile(f);
+    e.target.value = '';
+  });
+  ['dragenter','dragover'].forEach(ev => wrap.addEventListener(ev, e => { e.preventDefault(); wrap.style.borderColor='#58e0d0'; }));
+  ['dragleave','drop'].forEach(ev => wrap.addEventListener(ev, e => { e.preventDefault(); wrap.style.borderColor=''; }));
+  wrap.addEventListener('drop', e => {
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) openFile(f);
+  });
+  $('#reset').addEventListener('click', () => { if (spec){ detailToken++; view={t0:0,t1:audio.duration,f0:0,f1:spec.nyq}; draw(); scheduleDetail(200); } });
+  $('#save').addEventListener('click', () => {
+    if (!spec) return;
+    cv.toBlob(b => {
+      const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download='spek-web.png'; a.click();
+      setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+    }, 'image/png');
+  });
+  fftSel.addEventListener('change', () => { if (audio){ detail=null; detailToken++; build(); } });
+  window.addEventListener('resize', resize);
+  resize();
+})();
+</script>
+</body>
+</html>

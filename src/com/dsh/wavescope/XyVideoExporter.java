@@ -6,6 +6,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.RectF;
 import android.media.AudioFormat;
@@ -58,7 +59,7 @@ public final class XyVideoExporter {
     public static final int ENCODER_SOFTWARE = 2;
 
     private static final long MAX_PCM_BYTES = 500L * 1024L * 1024L;
-    private static final float PERSISTENCE_MS = 300.0f;
+    private static final int XY_BRIGHTNESS_BUCKETS = 16;
 
     private final Context context;
     private final Uri uri;
@@ -68,9 +69,7 @@ public final class XyVideoExporter {
     private final int format;
     private final int codec;
     private final int encoderMode;
-    private final float gain;
-    private final boolean mirrorX;
-    private final boolean mirrorY;
+    private final AppConfig config;
     private final Listener listener;
 
     private int sampleRate;
@@ -82,6 +81,7 @@ public final class XyVideoExporter {
     private File outputFile;
     private volatile boolean canceled;
     private AudioData audioData;
+    private PcmFileSource exportPcmSource;
 
     private static final class AudioSample {
         final byte[] data;
@@ -102,8 +102,7 @@ public final class XyVideoExporter {
 
     public XyVideoExporter(Context context, Uri uri, int width, int height, int fps,
                            int format, int codec, int encoderMode,
-                           float gain, boolean mirrorX, boolean mirrorY,
-                           Listener listener) {
+                           AppConfig config, Listener listener) {
         this.context = context.getApplicationContext();
         this.uri = uri;
         this.width = width;
@@ -112,9 +111,9 @@ public final class XyVideoExporter {
         this.format = format;
         this.codec = codec == CODEC_HEVC ? CODEC_HEVC : CODEC_AVC;
         this.encoderMode = encoderMode;
-        this.gain = Math.max(0.05f, Math.min(20f, gain));
-        this.mirrorX = mirrorX;
-        this.mirrorY = mirrorY;
+        AppConfig snapshot = config == null ? AppConfig.defaults() : config.copy();
+        snapshot.sanitize();
+        this.config = snapshot;
         this.listener = listener;
     }
 
@@ -135,6 +134,7 @@ public final class XyVideoExporter {
             postProgress(1, "解码音频");
             decodeToPcm();
             if (isCanceled()) throw new IOException("导出已取消");
+            exportPcmSource = new PcmFileSource(pcmFile, sampleRate, channels);
             if (sampleRate <= 0 || totalAudioFrames < 2) {
                 throw new IOException("没有解码出音频样本");
             }
@@ -151,6 +151,10 @@ public final class XyVideoExporter {
             if (outputFile != null) outputFile.delete();
             throw e;
         } finally {
+            if (exportPcmSource != null) {
+                exportPcmSource.close();
+                exportPcmSource = null;
+            }
             if (pcmFile != null) pcmFile.delete();
         }
     }
@@ -610,9 +614,12 @@ public final class XyVideoExporter {
                 mp4.start();
             } else {
                 byte[] videoCsd = codec == CODEC_HEVC
-                        ? csdBytes(videoFormat) : videoCsdBytes(videoFormat);
+                        ? toHevcC(csdBytes(videoFormat)) : videoCsdBytes(videoFormat);
                 if (videoCsd == null || videoCsd.length == 0) {
                     throw new IOException("编码器没有输出 " + codecLabel() + " 参数集");
+                }
+                if (codec == CODEC_HEVC && videoCsd[0] != 1) {
+                    throw new IOException("HEVC 参数集无法转换为 hvcC 配置");
                 }
                 byte[] audioCsd = audioData != null ? audioData.csd : null;
                 String videoCodecId = codec == CODEC_HEVC
@@ -716,6 +723,7 @@ public final class XyVideoExporter {
         RandomAccessFile pcm = null;
         Bitmap frame = null;
         Bitmap phosphor = null;
+        XyFrameCache xyCache = null;
         try {
             codec = MediaCodec.createByCodecName(choice.name);
             try {
@@ -740,29 +748,30 @@ public final class XyVideoExporter {
             byte[] yuv = new byte[width * height * 3 / 2];
             short[] audio = new short[Math.max(8192,
                     (int) Math.min(65536L, sampleRate / Math.max(1, fps) + 16))];
-            float[] points = new float[Math.max(16, audio.length * 2)];
-            Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
-            glow.setStyle(Paint.Style.STROKE);
-            glow.setStrokeCap(Paint.Cap.ROUND);
-            glow.setStrokeWidth(Math.max(2f, Math.min(width, height) * 0.010f));
-            glow.setColor(Color.YELLOW);
-            glow.setAlpha(22);
-            Paint core = new Paint(Paint.ANTI_ALIAS_FLAG);
-            core.setStyle(Paint.Style.STROKE);
-            core.setStrokeCap(Paint.Cap.ROUND);
-            core.setStrokeWidth(Math.max(1f, Math.min(width, height) * 0.0026f));
-            core.setColor(Color.YELLOW);
-            core.setAlpha(220);
+            int initialPoints = Math.max(16, Math.max(config.xyPointCount,
+                    (int) (sampleRate / (double) XyFrameCache.FPS) + 16));
+            float[] points = new float[initialPoints * 2];
+            float density = context.getResources().getDisplayMetrics().density;
+            Paint xyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            xyPaint.setStyle(Paint.Style.STROKE);
+            xyPaint.setStrokeJoin(Paint.Join.ROUND);
+            xyPaint.setColor(Color.YELLOW);
+            if (config.xyPixelMode) {
+                xyPaint.setStrokeCap(Paint.Cap.SQUARE);
+                xyPaint.setStrokeWidth(Math.max(1f, density * config.xyPixelSizeDp));
+            } else {
+                xyPaint.setStrokeCap(Paint.Cap.ROUND);
+                xyPaint.setStrokeWidth(Math.max(1f, density * 1.25f));
+            }
+            Path[] xyPaths = new Path[XY_BRIGHTNESS_BUCKETS];
+            for (int i = 0; i < xyPaths.length; i++) xyPaths[i] = new Path();
+            float xyScale = density * config.xyBrightness;
+            float pixelCell = density * config.xyPixelSizeDp;
+            boolean xyHasLast = false;
+            float xyLastX = 0f;
+            float xyLastY = 0f;
             Paint bg = new Paint();
             bg.setColor(Color.rgb(5, 9, 15));
-            Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
-            grid.setStyle(Paint.Style.STROKE);
-            grid.setStrokeWidth(Math.max(1f, Math.min(width, height) * 0.0012f));
-            grid.setColor(Color.rgb(32, 64, 74));
-            Paint axis = new Paint(Paint.ANTI_ALIAS_FLAG);
-            axis.setStyle(Paint.Style.STROKE);
-            axis.setStrokeWidth(Math.max(1f, Math.min(width, height) * 0.0016f));
-            axis.setColor(Color.rgb(54, 94, 104));
 
             pcm = new RandomAccessFile(pcmFile, "r");
             long lastAudioFrame = 0L;
@@ -772,91 +781,175 @@ public final class XyVideoExporter {
             boolean outputDone = false;
             int lastProgressPercent = -1;
 
+            boolean useCache = fps >= 60 && exportPcmSource != null;
+            boolean flexible = choice.colorFormat
+                    == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible;
+            int yuvColorFormat = flexible
+                    ? MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+                    : choice.colorFormat;
+            int cacheFrameCount = 0;
+            long lastContentFrame = -1L;
+            if (useCache) {
+                xyCache = new XyFrameCache(exportPcmSource);
+                float half = Math.min(width, height) * 0.41f;
+                xyCache.setTransform(width / 2f, height / 2f,
+                        config.gain * half, config.gain * half, pixelCell,
+                        config.xySwap, config.xyMirrorX, config.xyMirrorY,
+                        config.xyPixelMode);
+                xyCache.start();
+                cacheFrameCount = xyCache.getFrameCount();
+            }
+
             for (long frameIndex = 0; frameIndex < totalVideoFrames; frameIndex++) {
                 if (isCanceled()) throw new IOException("导出已取消");
-                long targetAudio = Math.min(totalAudioFrames,
-                        Math.round((frameIndex + 1.0) * sampleRate / fps));
-                long newFrames = Math.max(0L, targetAudio - lastAudioFrame);
-                if (newFrames > 0) {
-                    if (audio.length < newFrames * channels) {
-                        audio = new short[(int) newFrames * channels];
-                    }
-                    int bytes = (int) (newFrames * channels * 2);
-                    byte[] raw = new byte[bytes];
-                    pcm.readFully(raw);
-                    ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
-                    ShortBuffer sb = bb.asShortBuffer();
-                    sb.get(audio, 0, (int) (newFrames * channels));
-                    lastAudioFrame = targetAudio;
-                }
-
-                // Fade the phosphor layer by elapsed video time.
-                int fadeAlpha = 0;
-                if (PERSISTENCE_MS > 1f) {
-                    double tau = PERSISTENCE_MS / 3000.0;
-                    double loss = 1.0 - Math.exp(-(1.0 / fps) / tau);
-                    fadeAlpha = (int) Math.round(loss * 255.0);
-                    if (fadeAlpha < 1) fadeAlpha = 1;
-                }
-                if (fadeAlpha >= 250) {
-                    phosphorCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
-                } else if (fadeAlpha > 0) {
-                    phosphorCanvas.drawColor(Color.argb(fadeAlpha, 0, 0, 0),
-                            PorterDuff.Mode.DST_OUT);
-                }
-
-                if (newFrames > 0) {
-                    if (points.length < newFrames * 2) {
-                        points = new float[(int) newFrames * 2];
-                    }
-                    float half = Math.min(width, height) * 0.41f;
-                    float cx = width / 2f;
-                    float cy = height / 2f;
-                    int count = 0;
-                    for (int i = 0; i < newFrames; i++) {
-                        int idx = (int) i * channels;
-                        float xv;
-                        float yv;
-                        if (channels >= 2) {
-                            xv = audio[idx] / 32768.0f;
-                            yv = audio[idx + 1] / 32768.0f;
-                        } else {
-                            xv = monoPrevious / 32768.0f;
-                            yv = audio[idx] / 32768.0f;
-                            monoPrevious = audio[idx];
+                long newFrames = 0L;
+                int cachePoints = 0;
+                boolean newContent = true;
+                if (useCache) {
+                    long content = Math.min((long) cacheFrameCount - 1L,
+                            frameIndex * XyFrameCache.FPS / fps);
+                    if (content < 0L) content = 0L;
+                    newContent = content != lastContentFrame;
+                    if (newContent) {
+                        xyCache.requestFrame(content);
+                        long deadline = SystemClock.elapsedRealtime() + 8000L;
+                        while (cachePoints <= 0) {
+                            if (isCanceled()) throw new IOException("导出已取消");
+                            cachePoints = xyCache.copyFrame(content, points,
+                                    config.xyPointCount);
+                            if (cachePoints <= 0) {
+                                if (SystemClock.elapsedRealtime() > deadline) {
+                                    throw new IOException("XY 预渲染缓存未就绪");
+                                }
+                                Thread.sleep(1L);
+                            }
                         }
-                        if (mirrorX) xv = -xv;
-                        if (mirrorY) yv = -yv;
-                        points[count * 2] = cx + xv * gain * half;
-                        points[count * 2 + 1] = cy - yv * gain * half;
-                        count++;
+                        lastContentFrame = content;
                     }
-                    if (count > 0) {
-                        phosphorCanvas.drawPoints(points, 0, count * 2, glow);
-                        phosphorCanvas.drawPoints(points, 0, count * 2, core);
+                } else {
+                    long targetAudio = Math.min(totalAudioFrames,
+                            Math.round((frameIndex + 1.0) * sampleRate / fps));
+                    newFrames = Math.max(0L, targetAudio - lastAudioFrame);
+                    if (newFrames > 0) {
+                        if (audio.length < newFrames * channels) {
+                            audio = new short[(int) newFrames * channels];
+                        }
+                        int bytes = (int) (newFrames * channels * 2);
+                        byte[] raw = new byte[bytes];
+                        pcm.readFully(raw);
+                        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+                        ShortBuffer sb = bb.asShortBuffer();
+                        sb.get(audio, 0, (int) (newFrames * channels));
+                        lastAudioFrame = targetAudio;
                     }
                 }
 
-                frameCanvas.drawRect(0, 0, width, height, bg);
-                drawVideoGrid(frameCanvas, grid, axis);
-                frameCanvas.drawBitmap(phosphor, 0, 0, null);
-                frame.getPixels(argb, 0, width, 0, 0, width, height);
+                if (newContent) {
+                    // Fade the phosphor layer by elapsed content time.
+                    float persistence = config.xyPersistenceMs;
+                    if (persistence <= 1f) {
+                        phosphorCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+                        xyHasLast = false;
+                    } else {
+                        double tau = Math.max(1f, persistence) / 3000.0;
+                        double elapsed = useCache ? 1.0 / XyFrameCache.FPS : 1.0 / fps;
+                        double loss = 1.0 - Math.exp(-elapsed / tau);
+                        int fadeAlpha = (int) Math.round(loss * 255.0);
+                        if (fadeAlpha < 1) fadeAlpha = 1;
+                        if (fadeAlpha >= 246) {
+                            phosphorCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+                            xyHasLast = false;
+                        } else if (fadeAlpha > 0) {
+                            phosphorCanvas.drawColor(Color.argb(fadeAlpha, 0, 0, 0),
+                                    PorterDuff.Mode.DST_OUT);
+                        }
+                    }
+
+                    int count = 0;
+                    int start = 0;
+                    if (useCache) {
+                        count = cachePoints;
+                    } else if (newFrames > 0) {
+                        if (points.length < newFrames * 2) {
+                            points = new float[(int) newFrames * 2];
+                        }
+                        float half = Math.min(width, height) * 0.41f;
+                        float cx = width / 2f;
+                        float cy = height / 2f;
+                        for (int i = 0; i < newFrames; i++) {
+                            int idx = (int) i * channels;
+                            float xv;
+                            float yv;
+                            if (channels >= 2) {
+                                xv = audio[idx] / 32768.0f;
+                                yv = audio[idx + 1] / 32768.0f;
+                            } else {
+                                xv = monoPrevious / 32768.0f;
+                                yv = audio[idx] / 32768.0f;
+                                monoPrevious = audio[idx];
+                            }
+                            if (config.xySwap) {
+                                float tmp = xv;
+                                xv = yv;
+                                yv = tmp;
+                            }
+                            if (config.xyMirrorX) xv = -xv;
+                            if (config.xyMirrorY) yv = -yv;
+                            float px = cx + xv * config.gain * half;
+                            float py = cy - yv * config.gain * half;
+                            if (config.xyPixelMode && pixelCell > 0f) {
+                                px = Math.round(px / pixelCell) * pixelCell;
+                                py = Math.round(py / pixelCell) * pixelCell;
+                            }
+                            points[count * 2] = px;
+                            points[count * 2 + 1] = py;
+                            count++;
+                        }
+                        if (config.xyPointCount > 0 && count > config.xyPointCount) {
+                            start = count - config.xyPointCount;
+                        }
+                    }
+                    if (start < count) {
+                        for (Path path : xyPaths) path.reset();
+                        if (xyHasLast) {
+                            addXyExportSegment(xyPaths, xyLastX, xyLastY,
+                                    points[start * 2], points[start * 2 + 1], xyScale);
+                        }
+                        for (int i = start + 1; i < count; i++) {
+                            addXyExportSegment(xyPaths,
+                                    points[(i - 1) * 2], points[(i - 1) * 2 + 1],
+                                    points[i * 2], points[i * 2 + 1], xyScale);
+                        }
+                        for (int b = 0; b < xyPaths.length; b++) {
+                            if (xyPaths[b].isEmpty()) continue;
+                            int alpha = Math.round(255.0f * b / (xyPaths.length - 1));
+                            xyPaint.setAlpha(alpha);
+                            phosphorCanvas.drawPath(xyPaths[b], xyPaint);
+                        }
+                        xyPaint.setAlpha(150);
+                        xyLastX = points[(count - 1) * 2];
+                        xyLastY = points[(count - 1) * 2 + 1];
+                        xyHasLast = true;
+                    }
+
+                    frameCanvas.drawRect(0, 0, width, height, bg);
+                    frameCanvas.drawBitmap(phosphor, 0, 0, null);
+                    frame.getPixels(argb, 0, width, 0, 0, width, height);
+                    fillYuv(argb, yuv, yuvColorFormat);
+                }
 
                 int inputIndex = codec.dequeueInputBuffer(10000);
                 if (inputIndex < 0) throw new IOException("视频编码器输入超时");
                 long pts = frameIndex * 1_000_000L / fps;
-                boolean flexible = choice.colorFormat
-                        == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible;
                 if (flexible) {
                     android.media.Image image = codec.getInputImage(inputIndex);
                     if (image == null) throw new IOException("无法获取编码输入图像");
-                    fillImage(image, argb, yuv);
+                    fillImageFromYuv(image, yuv);
                     codec.queueInputBuffer(inputIndex, 0, width * height * 3 / 2, pts, 0);
                 } else {
                     ByteBuffer buffer = codec.getInputBuffer(inputIndex);
                     if (buffer == null) throw new IOException("无法获取编码输入缓冲区");
                     buffer.clear();
-                    fillYuv(argb, yuv, choice.colorFormat);
                     buffer.put(yuv);
                     codec.queueInputBuffer(inputIndex, 0, yuv.length, pts, 0);
                 }
@@ -930,6 +1023,7 @@ public final class XyVideoExporter {
             }
             postProgress(96, "封装视频");
         } finally {
+            if (xyCache != null) xyCache.stop();
             if (sink != null) sink.abort();
             try { if (codec != null) codec.stop(); } catch (Exception ignored) {}
             try { if (codec != null) codec.release(); } catch (Exception ignored) {}
@@ -977,6 +1071,135 @@ public final class XyVideoExporter {
             return data;
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    private static final class BitReader {
+        private final byte[] data;
+        private int bitPos;
+
+        BitReader(byte[] data) {
+            this.data = data;
+        }
+
+        int read(int n) {
+            int v = 0;
+            for (int i = 0; i < n; i++) {
+                int index = bitPos >> 3;
+                int bit = index < data.length
+                        ? (data[index] >> (7 - (bitPos & 7))) & 1 : 0;
+                v = (v << 1) | bit;
+                bitPos++;
+            }
+            return v;
+        }
+
+        long readLong(int n) {
+            long v = 0L;
+            for (int i = 0; i < n; i++) {
+                int index = bitPos >> 3;
+                int bit = index < data.length
+                        ? (data[index] >> (7 - (bitPos & 7))) & 1 : 0;
+                v = (v << 1) | bit;
+                bitPos++;
+            }
+            return v;
+        }
+    }
+
+    /**
+     * Converts Annex-B VPS/SPS/PPS (the form MediaCodec usually reports for
+     * HEVC csd-0) into the HEVCDecoderConfigurationRecord that Matroska's
+     * V_MPEGH/ISO/HEVC CodecPrivate requires. Already-converted hvcC is
+     * returned unchanged.
+     */
+    static byte[] toHevcC(byte[] csd) {
+        if (csd == null || csd.length == 0) return csd;
+        if (csd[0] == 1) return csd;
+        List<byte[]> vps = new ArrayList<>();
+        List<byte[]> sps = new ArrayList<>();
+        List<byte[]> pps = new ArrayList<>();
+        int pos = 0;
+        while (pos < csd.length) {
+            int start = findStartCode(csd, pos);
+            if (start < 0) break;
+            int payload = start + startCodeLength(csd, start);
+            if (payload >= csd.length) break;
+            int next = findStartCode(csd, payload);
+            int end = next >= 0 ? next : csd.length;
+            while (end > payload && csd[end - 1] == 0) end--;
+            if (end > payload) {
+                int type = (csd[payload] >> 1) & 0x3F;
+                byte[] nal = new byte[end - payload];
+                System.arraycopy(csd, payload, nal, 0, nal.length);
+                if (type == 32) vps.add(nal);
+                else if (type == 33) sps.add(nal);
+                else if (type == 34) pps.add(nal);
+            }
+            pos = end;
+        }
+        if (sps.isEmpty()) return csd;
+        byte[] spsNal = sps.get(0);
+        ByteArrayOutputStream rbsp = new ByteArrayOutputStream();
+        int zeros = 0;
+        for (int i = 2; i < spsNal.length; i++) {
+            int b = spsNal[i] & 0xFF;
+            if (zeros >= 2 && b == 3) {
+                zeros = 0;
+                continue;
+            }
+            rbsp.write(b);
+            zeros = b == 0 ? zeros + 1 : 0;
+        }
+        BitReader br = new BitReader(rbsp.toByteArray());
+        br.read(4); // sps_video_parameter_set_id
+        int maxSubLayers = br.read(3);
+        int nesting = br.read(1);
+        int profileSpace = br.read(2);
+        int tier = br.read(1);
+        int profileIdc = br.read(5);
+        long compat = br.readLong(32);
+        int sourceFlags = br.read(4);
+        long constraint = ((long) sourceFlags << 44) | br.readLong(44);
+        int levelIdc = br.read(8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(1);
+        out.write((profileSpace << 6) | (tier << 5) | profileIdc);
+        out.write((int) (compat >> 24) & 0xFF);
+        out.write((int) (compat >> 16) & 0xFF);
+        out.write((int) (compat >> 8) & 0xFF);
+        out.write((int) compat & 0xFF);
+        for (int i = 5; i >= 0; i--) {
+            out.write((int) (constraint >> (i * 8)) & 0xFF);
+        }
+        out.write(levelIdc);
+        out.write(0xF0); out.write(0x00); // min_spatial_segmentation_idc = 0
+        out.write(0xFC);                    // parallelismType = 0
+        out.write(0xFD);                    // chroma_format_idc = 1 (4:2:0)
+        out.write(0xF8);                    // bit_depth_luma_minus8 = 0
+        out.write(0xF8);                    // bit_depth_chroma_minus8 = 0
+        out.write(0x00); out.write(0x00);   // avgFrameRate = 0
+        int numTemporalLayers = Math.min(7, maxSubLayers + 1);
+        out.write((numTemporalLayers << 3) | ((nesting & 1) << 2) | 3);
+        int arrays = (vps.isEmpty() ? 0 : 1) + 1 + (pps.isEmpty() ? 0 : 1);
+        out.write(arrays);
+        writeHevcArray(out, 32, vps);
+        writeHevcArray(out, 33, sps);
+        writeHevcArray(out, 34, pps);
+        return out.toByteArray();
+    }
+
+    private static void writeHevcArray(ByteArrayOutputStream out, int type,
+                                       List<byte[]> nals) {
+        if (nals.isEmpty()) return;
+        out.write(0x80 | type);
+        out.write((nals.size() >> 8) & 0xFF);
+        out.write(nals.size() & 0xFF);
+        for (byte[] nal : nals) {
+            out.write((nal.length >> 8) & 0xFF);
+            out.write(nal.length & 0xFF);
+            for (byte b : nal) out.write(b & 0xFF);
         }
     }
 
@@ -1115,7 +1338,7 @@ public final class XyVideoExporter {
         return out.toByteArray();
     }
 
-    private int findStartCode(byte[] data, int from) {
+    private static int findStartCode(byte[] data, int from) {
         for (int i = from; i + 2 < data.length; i++) {
             if (data[i] == 0 && data[i + 1] == 0) {
                 if (data[i + 2] == 1) return i;
@@ -1125,7 +1348,7 @@ public final class XyVideoExporter {
         return -1;
     }
 
-    private int startCodeLength(byte[] data, int at) {
+    private static int startCodeLength(byte[] data, int at) {
         return at + 3 < data.length && data[at + 2] == 0 && data[at + 3] == 1 ? 4 : 3;
     }
 
@@ -1177,6 +1400,10 @@ public final class XyVideoExporter {
 
     private void fillImage(android.media.Image image, int[] argb, byte[] yuv) {
         fillYuv(argb, yuv, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar);
+        fillImageFromYuv(image, yuv);
+    }
+
+    private void fillImageFromYuv(android.media.Image image, byte[] yuv) {
         int w = width;
         int h = height;
         android.media.Image.Plane[] planes = image.getPlanes();
@@ -1208,20 +1435,23 @@ public final class XyVideoExporter {
         }
     }
 
-    private void drawVideoGrid(Canvas canvas, Paint grid, Paint axis) {
-        float margin = Math.min(width, height) * 0.08f;
-        RectF plot = new RectF(margin, margin, width - margin, height - margin);
-        float cx = plot.centerX();
-        float cy = plot.centerY();
-        float rx = plot.width() / 2f;
-        float ry = plot.height() / 2f;
-        canvas.drawRect(plot, axis);
-        canvas.drawLine(plot.left, cy, plot.right, cy, grid);
-        canvas.drawLine(cx, plot.top, cx, plot.bottom, grid);
-        for (int i = 1; i <= 3; i++) {
-            RectF r = new RectF(cx - rx * i / 3f, cy - ry * i / 3f,
-                    cx + rx * i / 3f, cy + ry * i / 3f);
-            canvas.drawOval(r, i == 2 ? axis : grid);
-        }
+    private static void addXyExportSegment(Path[] paths,
+                                           float x1, float y1, float x2, float y2,
+                                           float scale) {
+        float dx = x2 - x1;
+        float dy = y2 - y1;
+        float length = (float) Math.hypot(dx, dy);
+        float factor = scale / (length + scale);
+        if (factor > 1.0f) factor = 1.0f;
+        if (factor < 0.06f) factor = 0.06f;
+        float normalized = (factor - 0.06f) / 0.94f;
+        int bucket = Math.round(normalized * (paths.length - 1));
+        if (bucket < 0) bucket = 0;
+        if (bucket >= paths.length) bucket = paths.length - 1;
+        Path path = paths[bucket];
+        path.moveTo(x1, y1);
+        path.lineTo(x2, y2);
     }
+
+
 }

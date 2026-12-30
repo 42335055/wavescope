@@ -3,13 +3,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD="$ROOT/build"
-SDK_JAR="${SDK_JAR:-$ROOT/sdk/android.jar}"
-BT="${BT:-/usr/lib/android-sdk/build-tools/29.0.3}"
+SDK_JAR="$ROOT/sdk/android.jar"
+BT="/usr/lib/android-sdk/build-tools/29.0.3"
 AAPT2="$BT/aapt2"
 ZIPALIGN="$BT/zipalign"
 APKSIGNER="$BT/apksigner"
-R8="${R8:-$ROOT/tools/r8.jar}"
-KEYSTORE="${KEYSTORE:-$ROOT/wavescope-release.jks}"
+R8="$ROOT/tools/r8.jar"
+KEYSTORE="$ROOT/wavescope-release.jks"
 KS_PASS="${KS_PASS:?请先设置 KS_PASS 环境变量}"
 KEY_ALIAS="wavescope"
 
@@ -37,8 +37,9 @@ echo "[2/6] Linking resources and manifest"
   --auto-add-overlay \
   --min-sdk-version 23 \
   --target-sdk-version 33 \
-  --version-code 77 \
-  --version-name "1.1" \
+  --version-code 97 \
+  --version-name "1.3.18" \
+  -A "$ROOT/assets" \
   "$BUILD/res/resources.zip"
 
 echo "[3/6] Compiling Java"
@@ -78,21 +79,21 @@ fi
   --ks-pass "pass:$KS_PASS" \
   --key-pass "pass:$KS_PASS" \
   --min-sdk-version 23 \
-  --out "$BUILD/WaveScope-1.0.28.apk" \
+  --out "$BUILD/WaveScope-1.3.18.apk" \
   "$BUILD/app-aligned.apk"
 
-"$APKSIGNER" verify --verbose "$BUILD/WaveScope-1.0.28.apk" > "$BUILD/verify.txt"
-"$AAPT2" dump badging "$BUILD/WaveScope-1.0.28.apk" > "$BUILD/badging.txt" 2>&1 || true
-ls -lh "$BUILD/WaveScope-1.0.28.apk"
-echo "Built: $BUILD/WaveScope-1.0.28.apk"
+"$APKSIGNER" verify --verbose "$BUILD/WaveScope-1.3.18.apk" > "$BUILD/verify.txt"
+"$AAPT2" dump badging "$BUILD/WaveScope-1.3.18.apk" > "$BUILD/badging.txt" 2>&1 || true
+ls -lh "$BUILD/WaveScope-1.3.18.apk"
+echo "Built: $BUILD/WaveScope-1.3.18.apk"
 
 # Export source alongside the APK.
 SOURCE_README="$ROOT/SOURCE_README.txt"
-SOURCE_ZIP="$BUILD/WaveScope-1.0.28-source.zip"
+SOURCE_ZIP="$BUILD/WaveScope-1.3.18-source.zip"
 rm -f "$SOURCE_ZIP"
 (
   cd "$ROOT"
-  zip -q -r "$SOURCE_ZIP" src res AndroidManifest.xml build.sh
+  zip -q -r "$SOURCE_ZIP" src res assets AndroidManifest.xml build.sh
   if [ -f "$SOURCE_README" ]; then
     zip -q -j "$SOURCE_ZIP" "$SOURCE_README"
   fi
@@ -100,7 +101,7 @@ rm -f "$SOURCE_ZIP"
 ls -lh "$SOURCE_ZIP"
 echo "Source: $SOURCE_ZIP"
 
-JAVA_ZIP="$BUILD/WaveScope-1.0.28-java.zip"
+JAVA_ZIP="$BUILD/WaveScope-1.3.18-java.zip"
 rm -f "$JAVA_ZIP"
 (
   cd "$ROOT"
@@ -114,7 +115,7 @@ echo "Java: $JAVA_ZIP"
 
 DEST="/sdcard/Download/DSH-Go"
 if [ -d "$DEST" ]; then
-  cp "$BUILD/WaveScope-1.0.28.apk" "$DEST/WaveScope-1.0.28.apk"
+  cp "$BUILD/WaveScope-1.3.18.apk" "$DEST/WaveScope-1.3.18.apk"
   cp "$SOURCE_ZIP" "$DEST/$(basename "$SOURCE_ZIP")"
   cp "$JAVA_ZIP" "$DEST/$(basename "$JAVA_ZIP")"
   echo "Published APK, source and Java sources to $DEST"

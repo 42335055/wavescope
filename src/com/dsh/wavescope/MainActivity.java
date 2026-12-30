@@ -77,6 +77,7 @@ public final class MainActivity extends Activity {
     private TextView tabMic;
     private TextView tabMedia;
     private TextView tabImageAudio;
+    private TextView tabSoundImage;
     private TextView tabXt;
     private TextView tabXy;
     private TextView tabFft;
@@ -596,6 +597,7 @@ public final class MainActivity extends Activity {
         tabMic = findViewById(R.id.tab_mic);
         tabMedia = findViewById(R.id.tab_media);
         tabImageAudio = findViewById(R.id.tab_image_audio);
+        tabSoundImage = findViewById(R.id.tab_sound_image);
         tabXt = findViewById(R.id.tab_xt);
         tabXy = findViewById(R.id.tab_xy);
         tabFft = findViewById(R.id.tab_fft);
@@ -628,6 +630,8 @@ public final class MainActivity extends Activity {
         tabMic.setOnClickListener(v -> onMicTab());
         tabMedia.setOnClickListener(v -> onMediaTab());
         tabImageAudio.setOnClickListener(v -> openImagePickerForAudio());
+        tabSoundImage.setOnClickListener(v ->
+                startActivity(new Intent(MainActivity.this, SpectrogramActivity.class)));
 
         tabXt.setOnClickListener(v -> setMode(AppConfig.MODE_XT));
         tabXy.setOnClickListener(v -> setMode(AppConfig.MODE_XY));
@@ -733,12 +737,15 @@ public final class MainActivity extends Activity {
         scope.setTriggerRising(config.triggerRising);
         scope.setAutoTrigger(config.autoTrigger);
         scope.setXyPersistenceMs(config.xyPersistenceMs);
+        scope.setXyBrightness(config.xyBrightness);
+        scope.setXyPreRender(config.xyPreRender);
         scope.setXySmooth(config.xySmooth);
         scope.setXyMirrorX(config.xyMirrorX);
         scope.setXyMirrorY(config.xyMirrorY);
         scope.setXySwap(config.xySwap);
         scope.setXyPixelMode(config.xyPixelMode);
         scope.setXyPixelSizeDp(config.xyPixelSizeDp);
+        scope.setXyPointLimit(config.xyPointCount);
         scope.setShowMeasurements(config.showMeasurements);
         scope.setWaterfallSpeed(config.waterfallSpeed);
         scope.setWaterfallLevels(config.waterfallBlack, config.waterfallWhite);
@@ -877,6 +884,7 @@ public final class MainActivity extends Activity {
         tabMic.setSelected(source == SRC_MIC);
         tabMedia.setSelected(source == SRC_MEDIA);
         tabImageAudio.setSelected(false);
+        tabSoundImage.setSelected(false);
     }
 
     private void updateStatusPill() {
@@ -1590,6 +1598,8 @@ public final class MainActivity extends Activity {
         items.add("PNG 图表截图");
         final int waterfallIndex = hasWaterfall ? items.size() : -1;
         if (hasWaterfall) items.add("瀑布大图 PNG");
+        final int xyVideoIndex = hasWaterfall ? items.size() : -1;
+        if (hasWaterfall) items.add("XY 相图视频");
         new AlertDialog.Builder(this)
                 .setTitle("导出")
                 .setItems(items.toArray(new String[0]), (dialog, which) -> {
@@ -1599,6 +1609,8 @@ public final class MainActivity extends Activity {
                         exportPng();
                     } else if (which == waterfallIndex) {
                         showWaterfallTypeDialog();
+                    } else if (which == xyVideoIndex) {
+                        showXyVideoDialog();
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -2080,8 +2092,7 @@ public final class MainActivity extends Activity {
             String error = null;
             try {
                 XyVideoExporter exporter = new XyVideoExporter(this, exportUri,
-                        w, h, fps, format, codec, encoderMode, config.gain,
-                        config.xyMirrorX, config.xyMirrorY,
+                        w, h, fps, format, codec, encoderMode, config,
                         new XyVideoExporter.Listener() {
                             @Override
                             public void onProgress(int percent, String message) {

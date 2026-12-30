@@ -354,13 +354,15 @@ public final class MatroskaH264Writer {
     }
 
     private int vintLength(long value) {
-        if (value < (1L << 7)) return 1;
-        if (value < (1L << 14)) return 2;
-        if (value < (1L << 21)) return 3;
-        if (value < (1L << 28)) return 4;
-        if (value < (1L << 35)) return 5;
-        if (value < (1L << 42)) return 6;
-        if (value < (1L << 49)) return 7;
+        // A vint whose value bits are all 1 is reserved as "unknown size";
+        // sizes that would hit that value need one more byte.
+        if (value < (1L << 7) - 1) return 1;
+        if (value < (1L << 14) - 1) return 2;
+        if (value < (1L << 21) - 1) return 3;
+        if (value < (1L << 28) - 1) return 4;
+        if (value < (1L << 35) - 1) return 5;
+        if (value < (1L << 42) - 1) return 6;
+        if (value < (1L << 49) - 1) return 7;
         return 8;
     }
 

@@ -154,6 +154,24 @@ public final class SettingsDialog {
         persistenceBar.setMax(2000);
         persistenceBar.setProgress(Math.round(config.xyPersistenceMs));
 
+        final TextView xyBrightnessValue = valueText(activity, "", density, cyan, mono);
+        LinearLayout xyBrightnessRow = sliderHeader(activity, density, "XY 亮度", xyBrightnessValue,
+                textColor, secondary, sans);
+        content.addView(xyBrightnessRow);
+        final SeekBar xyBrightnessBar = seekBar(activity, density, cyan);
+        content.addView(xyBrightnessBar);
+        xyBrightnessBar.setMax(1000);
+        xyBrightnessBar.setProgress(brightnessToProgress(config.xyBrightness));
+
+        final TextView xyPointValue = valueText(activity, "", density, cyan, mono);
+        LinearLayout xyPointRow = sliderHeader(activity, density, "XY 点数", xyPointValue,
+                textColor, secondary, sans);
+        content.addView(xyPointRow);
+        final SeekBar xyPointBar = seekBar(activity, density, cyan);
+        content.addView(xyPointBar);
+        xyPointBar.setMax(255);
+        xyPointBar.setProgress((config.xyPointCount - 64) / 64);
+
         LinearLayout xyMirrorXRow = new LinearLayout(activity);
         xyMirrorXRow.setOrientation(LinearLayout.HORIZONTAL);
         xyMirrorXRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -194,7 +212,7 @@ public final class SettingsDialog {
         content.addView(xySwapRow);
 
         TextView xyNote = text(activity,
-                "XY 不再使用时间窗口：每个采集到的样本都会以散点进入余辉图层，不连接相邻采样点。余辉越长，散点保留越久；左右/上下镜像只改变显示方向，不改变数据。",
+                "XY 不使用时间窗口；XY 点数限制每帧写入余辉层的最多采样点数，余辉仍会保留之前绘制的点。余辉越长，散点保留越久；左右/上下镜像只改变显示方向。",
                 10, muted, sans);
         xyNote.setLineSpacing(dp(density, 3), 1.0f);
         xyNote.setPadding(0, dp(density, 8), 0, 0);
@@ -265,6 +283,19 @@ public final class SettingsDialog {
         pixelRow.addView(pixelSwitch);
         content.addView(pixelRow);
 
+        LinearLayout preRenderRow = new LinearLayout(activity);
+        preRenderRow.setOrientation(LinearLayout.HORIZONTAL);
+        preRenderRow.setGravity(Gravity.CENTER_VERTICAL);
+        preRenderRow.setPadding(0, dp(density, 8), 0, 0);
+        TextView preRenderLabel = text(activity, "XY 文件预渲染", 13, textColor, sans);
+        preRenderRow.addView(preRenderLabel, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final Switch preRenderSwitch = new Switch(activity);
+        preRenderSwitch.setChecked(config.xyPreRender);
+        styleSwitch(preRenderSwitch, cyan, activity);
+        preRenderRow.addView(preRenderSwitch);
+        content.addView(preRenderRow);
+
         LinearLayout measureRow = new LinearLayout(activity);
         measureRow.setOrientation(LinearLayout.HORIZONTAL);
         measureRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -287,7 +318,7 @@ public final class SettingsDialog {
         content.addView(pixelSizeBar);
 
         TextView renderNote = text(activity,
-                "目标帧率限制重绘频率，可降低发热与耗电；像素点阵把 XY 散点吸附到像素网格，形成数字示波器的马赛克效果。",
+                "目标帧率限制重绘频率，可降低发热与耗电；像素点阵把 XY 散点吸附到像素网格，形成数字示波器的马赛克效果；XY 文件预渲染会在后台提前约 1.5 秒计算导入文件的 60fps 点坐标，播放时直接取帧，不改变采样率和分辨率。",
                 10, muted, sans);
         renderNote.setLineSpacing(dp(density, 3), 1.0f);
         renderNote.setPadding(0, dp(density, 8), 0, 0);
@@ -302,6 +333,10 @@ public final class SettingsDialog {
 
         pixelSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             config.xyPixelMode = isChecked;
+            onChanged.onChanged(config);
+        });
+        preRenderSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            config.xyPreRender = isChecked;
             onChanged.onChanged(config);
         });
         measureSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
@@ -384,6 +419,26 @@ public final class SettingsDialog {
                 onChanged.onChanged(config);
             });
         }
+        xyPointBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                config.xyPointCount = 64 + progress * 64;
+                xyPointValue.setText(String.valueOf(config.xyPointCount));
+                onChanged.onChanged(config);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        xyBrightnessBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                config.xyBrightness = progressToBrightness(progress);
+                xyBrightnessValue.setText(formatBrightness(config.xyBrightness));
+                onChanged.onChanged(config);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
         persistenceBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
@@ -430,6 +485,8 @@ public final class SettingsDialog {
         timeValue.setText(formatTimebase(config.timePerDivMs));
         triggerValue.setText(String.format(Locale.US, "%+.2f", config.triggerLevel));
         persistenceValue.setText(formatPersistence(config.xyPersistenceMs));
+        xyBrightnessValue.setText(formatBrightness(config.xyBrightness));
+        xyPointValue.setText(String.valueOf(config.xyPointCount));
         syncChips(edgeChips, config.triggerRising ? 0 : 1);
         int selectedFft = 0;
         for (int i = 0; i < AppConfig.FFT_SIZES.length; i++) {
@@ -456,9 +513,12 @@ public final class SettingsDialog {
             config.triggerRising = defaults.triggerRising;
             config.autoTrigger = defaults.autoTrigger;
             config.xyPersistenceMs = defaults.xyPersistenceMs;
+            config.xyBrightness = defaults.xyBrightness;
+            config.xyPointCount = defaults.xyPointCount;
             config.xyMirrorX = defaults.xyMirrorX;
             config.xyMirrorY = defaults.xyMirrorY;
             config.xySwap = defaults.xySwap;
+            config.xyPreRender = defaults.xyPreRender;
             config.xyPixelMode = defaults.xyPixelMode;
             config.xyPixelSizeDp = defaults.xyPixelSizeDp;
             config.targetFps = defaults.targetFps;
@@ -468,11 +528,14 @@ public final class SettingsDialog {
             timeBar.setProgress(timeToProgress(config.timePerDivMs));
             triggerBar.setProgress(Math.round((config.triggerLevel + 1.0f) * 1000.0f));
             persistenceBar.setProgress(Math.round(config.xyPersistenceMs));
+            xyBrightnessBar.setProgress(brightnessToProgress(config.xyBrightness));
+            xyPointBar.setProgress((config.xyPointCount - 64) / 64);
             autoSwitch.setChecked(config.autoTrigger);
             logSwitch.setChecked(config.logFrequency);
             xyMirrorXSwitch.setChecked(config.xyMirrorX);
             xyMirrorYSwitch.setChecked(config.xyMirrorY);
             xySwapSwitch.setChecked(config.xySwap);
+            preRenderSwitch.setChecked(config.xyPreRender);
             pixelSwitch.setChecked(config.xyPixelMode);
             measureSwitch.setChecked(config.showMeasurements);
             pixelSizeBar.setProgress(Math.round((config.xyPixelSizeDp - 1.0f) * 10f));
@@ -486,7 +549,9 @@ public final class SettingsDialog {
             timeValue.setText(formatTimebase(config.timePerDivMs));
             triggerValue.setText(String.format(Locale.US, "%+.2f", config.triggerLevel));
             persistenceValue.setText(formatPersistence(config.xyPersistenceMs));
-                        syncChips(edgeChips, 0);
+            xyBrightnessValue.setText(formatBrightness(config.xyBrightness));
+            xyPointValue.setText(String.valueOf(config.xyPointCount));
+            syncChips(edgeChips, 0);
             int defaultIndex = 0;
             for (int i = 0; i < AppConfig.FFT_SIZES.length; i++) {
                 if (AppConfig.FFT_SIZES[i] == config.fftSize) {
@@ -670,6 +735,24 @@ public final class SettingsDialog {
         float max = 100.0f;
         float t = (float) (Math.log(Math.max(min, Math.min(max, ms)) / min) / Math.log(max / min));
         return Math.round(t * 1000.0f);
+    }
+
+    private static int brightnessToProgress(float brightness) {
+        float min = 0.1f;
+        float max = 8.0f;
+        float t = (float) (Math.log(Math.max(min, Math.min(max, brightness)) / min) / Math.log(max / min));
+        return Math.round(t * 1000.0f);
+    }
+
+    private static float progressToBrightness(int progress) {
+        float min = 0.1f;
+        float max = 8.0f;
+        float t = progress / 1000.0f;
+        return (float) (min * Math.pow(max / min, t));
+    }
+
+    private static String formatBrightness(float brightness) {
+        return String.format(Locale.US, "× %.2f", brightness);
     }
 
     private static float progressToTime(int progress) {

@@ -143,6 +143,17 @@
             android:clickable="true"
             android:focusable="true"
             android:text="@string/source_image_audio" />
+
+        <TextView
+            android:id="@+id/tab_sound_image"
+            style="@style/Text.Tab"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/seg_item"
+            android:clickable="true"
+            android:focusable="true"
+            android:text="@string/source_sound_image" />
     </LinearLayout>
 
     <LinearLayout
